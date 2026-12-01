@@ -87,7 +87,7 @@ function Invoke-FinOpsMultitool {
     $script:FinOpsRichConsole = $null
     $psm1Path = Join-Path $multitoolRoot 'FinOpsMultitool.psm1'
     if (Test-Path $psm1Path) {
-        Import-Module $psm1Path -Force
+        $multitoolModule = Import-Module $psm1Path -Force -PassThru
     }
     else {
         Write-Error "FinOpsMultitool.psm1 not found at $psm1Path"
@@ -1368,6 +1368,35 @@ function Invoke-FinOpsMultitool {
     # =====================================================================
     #  RUN SELECTED SCANS
     # =====================================================================
+    # Web cmdlets draw a "Reading web response stream" bar for every request, which
+    # flickers over the scan status across hundreds of metric reads. The scans run in
+    # FinOpsMultitool.psm1, and module functions read preference variables from their
+    # module's scope, not their caller's, so this sets the module's copy for the run
+    # and restores it afterward, even if the run is stopped.
+    function Invoke-WithoutWebProgress {
+        param(
+            [AllowNull()]$Module,
+            [Parameter(Mandatory)][scriptblock]$ScriptBlock
+        )
+
+        # The bar is cosmetic, so a missing module object never stops a scan.
+        if ($Module -isnot [psmoduleinfo]) { $Module = Get-Module -Name FinOpsMultitool }
+        if ($Module -isnot [psmoduleinfo]) { return & $ScriptBlock }
+
+        $savedProgress = & $Module {
+            $variable = Get-Variable -Name ProgressPreference -Scope Script -ErrorAction Ignore
+            if ($variable) { @{ Value = $variable.Value } }
+        }
+        & $Module { $script:ProgressPreference = 'SilentlyContinue' }
+        try {
+            & $ScriptBlock
+        }
+        finally {
+            if ($savedProgress) { & $Module { param($Value) $script:ProgressPreference = $Value } $savedProgress.Value }
+            else { & $Module { Remove-Variable -Name ProgressPreference -Scope Script -ErrorAction Ignore } }
+        }
+    }
+
     function Invoke-SelectedScans {
         param(
             [array]$Modules,
@@ -1624,11 +1653,6 @@ function Invoke-FinOpsMultitool {
         $srcColor = switch ($DataSource.Source) { 'Hub' { 'Green' } 'Export' { 'Cyan' } 'API' { 'Yellow' } 'GraphOnly' { 'DarkGray' } }
         Write-FinOpsConsole "  $srcLabel" -ForegroundColor $srcColor
         Write-FinOpsConsole ""
-
-        # Web cmdlets draw a "Reading web response stream" bar for every request. Over
-        # hundreds of metric calls it flickers over the scan status and slows each call.
-        # Scoped to this function, so the caller's preference is untouched afterward.
-        $ProgressPreference = 'SilentlyContinue'
 
         foreach ($mod in $selected) {
             $current++
@@ -5160,7 +5184,9 @@ h2[id] { scroll-margin-top: 85px; }
     }
 
     # Step 4: Run
-    $results = Invoke-SelectedScans -Modules $finalModules -Subscriptions $subs -TenantId $tenantId -DataSource $sourceChoice -PermissionInfo $permissionInfo
+    $results = Invoke-WithoutWebProgress -Module $multitoolModule -ScriptBlock {
+        Invoke-SelectedScans -Modules $finalModules -Subscriptions $subs -TenantId $tenantId -DataSource $sourceChoice -PermissionInfo $permissionInfo
+    }
     # Keep the documented drill-down name; each run overwrites any global value, including one set by the caller.
     $global:FinOpsResults = $results
 
