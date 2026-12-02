@@ -5,13 +5,13 @@
 # EXPLORER.SCANPROGRESS.TESTS.PS1
 # KEEPING WEB REQUEST PROGRESS BARS OUT OF THE SCAN OUTPUT
 ###########################################################################
-# The scans run in FinOpsMultitool.psm1, so a progress preference set by the
+# The scans run in FinOpsExplorer.psm1, so a progress preference set by the
 # launcher doesn't reach them. These tests load Invoke-WithoutWebProgress
 # from Explorer's launcher and run it against a stand-in module.
 ###########################################################################
 Describe 'Hiding web request progress during scans' {
     BeforeAll {
-        $launcher = Join-Path $PSScriptRoot '../Private/FinOpsMultitool/Invoke-FinOpsMultitool.ps1'
+        $launcher = Join-Path $PSScriptRoot '../Private/FinOpsExplorer/Invoke-FinOpsExplorer.ps1'
         $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$null, [ref]$null)
         foreach ($definition in $ast.FindAll({
                     param($node)
@@ -61,9 +61,9 @@ Describe 'Hiding web request progress during scans' {
 
     It 'Runs the scan unchanged when the module object is <Case>' -ForEach @(
         @{ Case = 'missing'; Value = $null }
-        @{ Case = 'not a module'; Value = [pscustomobject]@{ Name = 'FinOpsMultitool' } }
+        @{ Case = 'not a module'; Value = [pscustomobject]@{ Name = 'FinOpsExplorer' } }
     ) {
-        Mock Get-Module { [pscustomobject]@{ Name = 'FinOpsMultitool' } }
+        Mock Get-Module { [pscustomobject]@{ Name = 'FinOpsExplorer' } }
 
         Invoke-WithoutWebProgress -Module $Value -ScriptBlock { 'scan output' } | Should -Be 'scan output'
     }

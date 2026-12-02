@@ -62,11 +62,11 @@ Updated November 23, 2026.
 
 ## Startup screen
 
-![FinOps Explorer startup with the banner and a prompt to choose between scans and the pre-credit forecast.](docs/images/finops-multitool-startup.png)
+![FinOps Explorer startup with the banner and a prompt to choose between scans and the pre-credit forecast.](docs/images/finops-explorer-startup.png)
 
 ## Workflow
 
-![FinOps Explorer workflow: authenticate, set scope, choose a data source, collect read-only scan results, interpret findings, and export reports locally.](docs/images/finops-multitool-workflow.png)
+![FinOps Explorer workflow: authenticate, set scope, choose a data source, collect read-only scan results, interpret findings, and export reports locally.](docs/images/finops-explorer-workflow.png)
 
 ## Download
 
@@ -88,7 +88,7 @@ entry-point script.
 - Azure sign-in and appropriate access to the scope being scanned. Reader is a
   starting point; billing, cost, storage export, and hub data can require
   additional permissions. See the
-  [FinOps Explorer documentation](Private/FinOpsMultitool/README.md) for details.
+  [FinOps Explorer documentation](Private/FinOpsExplorer/README.md) for details.
 - Optional: **Monitoring Reader** on each subscription lets the Idle VMs scan
   read Azure Monitor metrics in batches of up to 50 VMs in the Azure public
   cloud. Without it, or in a sovereign cloud, the scan reads each VM
@@ -122,8 +122,9 @@ Start-FinOpsExplorer
 Running the public file with `-File` alone only defines the function; it does
 **not** open the TUI. Interactive startup handles authentication and lets you
 select subscriptions, data sources, and scans. Numbered prompts are used when
-the terminal cannot support arrow-key menus. `Start-FinOpsMultitool` remains
-available as a backward-compatible wrapper for existing scripts.
+the terminal cannot support arrow-key menus. `Start-FinOpsMultitool` still works
+but is deprecated. It runs `Start-FinOpsExplorer` and then shows a warning, so
+update existing scripts to call `Start-FinOpsExplorer`.
 
 Interactive startup lists the tenants you can reach by name, never by ID, so you
 can choose the customer to scan. Type part of a name to narrow the list, then
@@ -211,9 +212,9 @@ Prepare the session once, follow the path for your data source, and finish with
 use one subscription so you can check access and data coverage before expanding
 the scope. They don't create a hub, configure an export, or change Azure resources.
 
-![Scan selection menu grouped by category, with 25 of 26 scans selected and Billing Structure left off by default.](docs/images/finops-multitool-select-scans.png)
+![Scan selection menu grouped by category, with 25 of 26 scans selected and Billing Structure left off by default.](docs/images/finops-explorer-select-scans.png)
 
-![Scans running in the terminal with a progress bar, per-scan result counts, and elapsed time for each module.](docs/images/finops-multitool-running-scans.png)
+![Scans running in the terminal with a progress bar, per-scan result counts, and elapsed time for each module.](docs/images/finops-explorer-running-scans.png)
 
 ### Prepare your session
 
@@ -269,7 +270,7 @@ Use this path when a FinOps hub already ingests costs into Azure Data Explorer
     `ChargePeriodStart`, `SubAccountId`, `SubAccountName`, `ResourceId`,
     `ResourceType`, `x_ResourceGroupName`, and `Tags`. An arbitrary cost table
     isn't automatically compatible. See the
-    [Kusto provider](Private/FinOpsMultitool/modules/helpers/Get-FOHubProvider.ps1)
+    [Kusto provider](Private/FinOpsExplorer/modules/helpers/Get-FOHubProvider.ps1)
     for the query contract.
 3. For Fabric, open the KQL database and copy **Query URI** from **Database
     details**. Don't use the ingestion URI, a workspace sharing link, or a SQL
@@ -329,7 +330,7 @@ selected Kusto provider.
     for current-month Parquet data under `ingestion/Costs/yyyy/MM`. When that
     data isn't available, it can read uncompressed CSV files from the Hub's
     `msexports` container, selecting the newest populated billing period. The
-    [storage reader](Private/FinOpsMultitool/modules/helpers/Read-FinOpsHubData.ps1)
+    [storage reader](Private/FinOpsExplorer/modules/helpers/Read-FinOpsHubData.ps1)
     has specific format and folder expectations; it isn't a general file importer.
 5. After report generation, review scan status and compare the cost dates and
     currency with the source exports before sharing the report.
@@ -453,7 +454,7 @@ depends on the selected scans, scope, access, and service throttling.
 
 ## Review and share the results
 
-![Cost by tag results in the terminal, with per-tag spend, untagged totals, FinOps KPIs, and allocation guidance, using fictional tag values.](docs/images/finops-multitool-scan-results.png)
+![Cost by tag results in the terminal, with per-tag spend, untagged totals, FinOps KPIs, and allocation guidance, using fictional tag values.](docs/images/finops-explorer-scan-results.png)
 
 Want to see the output before running anything? [Browse a complete sample export](samples/scan-export)
 with the HTML report, per-scan CSVs, and the text summary. That data is synthetic.
@@ -678,7 +679,7 @@ prevent access to real Azure tenant information.
 ## Scope and validation
 
 This runtime distribution includes a local source-parity check, not an automated
-Azure scan test suite or CI setup. See the [detailed documentation](Private/FinOpsMultitool/README.md) for
+Azure scan test suite or CI setup. See the [detailed documentation](Private/FinOpsExplorer/README.md) for
 scan behavior and limitations. Publishing or loading the code does not prove
 that every Azure scan works for your identity and data source.
 

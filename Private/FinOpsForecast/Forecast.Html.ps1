@@ -990,7 +990,7 @@ function ConvertTo-ForecastDisclosureHtml {
 # -- Page ------------------------------------------------------------------
 function Get-ForecastHtmlStyle {
     # The scan report's palette, masthead, cards, tabs, and grid, from
-    # Invoke-FinOpsMultitool.ps1, then the forecast's charts and statements.
+    # Invoke-FinOpsExplorer.ps1, then the forecast's charts and statements.
     return @'
 :root {
   --energy-blue: #0000B3; --blue: #0078D4; --navy: #0D0061; --deep-blue: #000085;
@@ -1171,7 +1171,7 @@ tr:hover td { background: var(--surface); }
 }
 
 function Get-ForecastHtmlScript {
-    # The scan report's grid and tabs, from Invoke-FinOpsMultitool.ps1, with
+    # The scan report's grid and tabs, from Invoke-FinOpsExplorer.ps1, with
     # totals rows, sort keys for months, and focus kept on a usable page button.
     return @'
 (function () {
