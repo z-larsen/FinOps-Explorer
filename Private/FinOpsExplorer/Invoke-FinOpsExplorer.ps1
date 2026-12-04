@@ -1660,21 +1660,23 @@ function Invoke-FinOpsExplorer {
                     $exportSubscriptions = @($Subscriptions | Where-Object { $_.Id -in $exportData.CoveredSubscriptionIds })
                     $missingIds = @($Subscriptions.Id | Where-Object { $_ -notin $exportData.CoveredSubscriptionIds })
                     $unattributedNote = ''
-                    if ($exportData.ExcludedUnscopedCharges) {
-                        $unattributedNote = ' These totals exclude charges without a subscription ID.'
+                    if ($exportData.UnattributedRowCount -gt 0) {
+                        $rowLabel = if ($exportData.UnattributedRowCount -eq 1) { 'row' } else { 'rows' }
+                        $amounts = @($exportData.UnattributedCost | ForEach-Object { Format-BudgetAmount -Value $_.Cost -Currency $_.Currency }) -join '; '
+                        $unattributedNote = " Not included in these subscription totals: $($exportData.UnattributedRowCount) export $rowLabel with no subscription ($amounts), such as purchases or refunds billed outside a subscription."
                     }
                     $exportCoverage = [pscustomobject]@{
                         Name = $DataSource.Export.Name; CoverageIncomplete = ($missingIds.Count -gt 0)
                         CoveredSubscriptionIds = @($exportData.CoveredSubscriptionIds); UnverifiedSubscriptionIds = $missingIds
                         TotalSubs = $Subscriptions.Count; ScannedSubs = $exportSubscriptions.Count
-                        ExcludedUnscopedCharges = $exportData.ExcludedUnscopedCharges
+                        UnattributedRowCount = $exportData.UnattributedRowCount; UnattributedCost = @($exportData.UnattributedCost)
                         ActualPeriod = $exportData.ActualPeriod; DataDate = $exportData.DataDate
                         Note = "Export rows cover $($exportSubscriptions.Count) of $($Subscriptions.Count) selected subscriptions. Subscriptions without returned rows are unverified, not zero cost. Export period: $($exportData.ActualPeriod).$unattributedNote"
                     }
                     $results['_source_Export'] = $exportCoverage
                     $DataSource.CoverageNote = $exportCoverage.Note
                     Write-FinOpsConsole "  Export loaded: $($exportData.RowCount) selected-scope rows; period $($exportData.ActualPeriod)." -ForegroundColor Green
-                    Write-FinOpsConsole "  $($exportCoverage.Note)" -ForegroundColor $(if ($missingIds.Count -or $exportData.ExcludedUnscopedCharges) { 'Yellow' } else { 'DarkGray' })
+                    Write-FinOpsConsole "  $($exportCoverage.Note)" -ForegroundColor $(if ($missingIds.Count -or $exportData.UnattributedRowCount) { 'Yellow' } else { 'DarkGray' })
                 }
                 catch { $exportIssue = "Selected export data is unavailable or incomplete: $($_.Exception.Message)" }
             }

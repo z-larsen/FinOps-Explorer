@@ -349,7 +349,11 @@ function Select-CostExportData {
     $covered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $rows = [System.Collections.Generic.List[object]]::new()
     $currency = $null
-    $excludedUnscopedCharges = $false
+    # FOCUS permits a null SubAccountId on tenant-level charges such as MCA
+    # purchases and refunds. They belong to no subscription, so a scoped read
+    # excludes them and reports their count and amount in each currency.
+    $unattributedRows = 0
+    $unattributedCost = [System.Collections.Generic.SortedDictionary[string, double]]::new([System.StringComparer]::Ordinal)
     $getRowCurrency = {
         param($Row)
         $value = if ($costColumn -eq 'CostInUSD') { 'USD' }
@@ -371,7 +375,12 @@ function Select-CostExportData {
         if ($rawId -match '^/subscriptions/([0-9a-fA-F-]{36})(?:/|$)') { $rawId = $Matches[1] }
         if ([string]::IsNullOrWhiteSpace($rawId)) {
             if ($expected.Count -eq 0) { throw 'An export row has no subscription ID; coverage is incomplete.' }
-            $excludedUnscopedCharges = $true
+            $excludedAmount = Get-HubCostValue -Row $row -Column $costColumn
+            $excludedCurrency = & $getRowCurrency $row
+            $excludedTotal = 0.0
+            [void]$unattributedCost.TryGetValue($excludedCurrency, [ref]$excludedTotal)
+            $unattributedCost[$excludedCurrency] = $excludedTotal + $excludedAmount
+            $unattributedRows++
             continue
         }
         if (-not [guid]::TryParse($rawId, [ref]$parsedId)) { throw 'An export row has no valid subscription ID; coverage is incomplete.' }
@@ -405,7 +414,8 @@ function Select-CostExportData {
         PeriodsBySubscription = $period.PeriodsBySubscription
         RowCount = $rows.Count; NoData = ($rows.Count -eq 0); CostBasis = 'ActualCost'
         CoveredSubscriptionIds = @($covered); SelectedSubscriptionIds = @($expected)
-        ExcludedUnscopedCharges = $excludedUnscopedCharges
+        UnattributedRowCount = $unattributedRows
+        UnattributedCost = @(foreach ($entry in $unattributedCost.GetEnumerator()) { [pscustomobject]@{ Currency = $entry.Key; Cost = $entry.Value } })
         ExportCount = $ExportData.ExportCount
         Headers = @($columnMap.Keys); NoCostColumn = $false; CoverageIncomplete = $false
     }
