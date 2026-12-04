@@ -14,7 +14,7 @@ param()
 ###########################################################################
 Describe 'Choosing a tenant by name' {
     BeforeAll {
-        $launcher = Join-Path $PSScriptRoot '../Private/FinOpsMultitool/Invoke-FinOpsMultitool.ps1'
+        $launcher = Join-Path $PSScriptRoot '../Private/FinOpsExplorer/Invoke-FinOpsExplorer.ps1'
         $ast = [Management.Automation.Language.Parser]::ParseFile($launcher, [ref]$null, [ref]$null)
         foreach ($definition in $ast.FindAll({
                     param($node)

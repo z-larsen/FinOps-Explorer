@@ -96,7 +96,6 @@
 
     Requires an existing authenticated Azure context. Runs two scans without prompting and saves CSV, HTML, and text reports in a new
     private run folder under the current user's local application data.
-
 #>
 function Start-FinOpsExplorer {
     [CmdletBinding()]
@@ -128,18 +127,18 @@ function Start-FinOpsExplorer {
         throw "FinOps Explorer requires PowerShell 7 or later. This session is PowerShell $($PSVersionTable.PSVersion). Open PowerShell 7 with 'pwsh', import the module there, and run Start-FinOpsExplorer again. No scan was started."
     }
 
-    # Locate the Multitool TUI implementation
-    $multitoolRoot = Join-Path -Path $PSScriptRoot -ChildPath '../Private/FinOpsMultitool'
-    $tuiScript = Join-Path -Path $multitoolRoot -ChildPath 'Invoke-FinOpsMultitool.ps1'
+    # Locate the FinOps Explorer runtime
+    $explorerRoot = Join-Path -Path $PSScriptRoot -ChildPath '../Private/FinOpsExplorer'
+    $tuiScript = Join-Path -Path $explorerRoot -ChildPath 'Invoke-FinOpsExplorer.ps1'
 
     if (-not (Test-Path -Path $tuiScript)) {
-        Write-Error "FinOps Explorer files not found at '$multitoolRoot'. The module installation may be incomplete."
+        Write-Error "FinOps Explorer files not found at '$explorerRoot'. The module installation may be incomplete."
         return
     }
 
-    # Dot-source the TUI launcher so Invoke-FinOpsMultitool is defined here, then
-    # invoke it. The TUI imports its own module set (FinOpsMultitool.psm1) on launch,
+    # Dot-source the TUI launcher so Invoke-FinOpsExplorer is defined here, then
+    # invoke it. The TUI imports its own module set (FinOpsExplorer.psm1) on launch,
     # so it stays self-contained and does not leak $script: state into the module.
     . $tuiScript
-    Invoke-FinOpsMultitool @PSBoundParameters
+    Invoke-FinOpsExplorer @PSBoundParameters
 }

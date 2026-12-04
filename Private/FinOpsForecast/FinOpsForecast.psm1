@@ -10,16 +10,16 @@
 #          readers, private report folders, and console helpers.
 #
 # Reuse model:
-# - FinOpsMultitool.psm1 provides the storage, export, billing scope, and
+# - FinOpsExplorer.psm1 provides the storage, export, billing scope, and
 #   private-directory helpers.
 # - Explorer's console and report helpers are nested inside
-#   Invoke-FinOpsMultitool, so they're loaded from that script's syntax
+#   Invoke-FinOpsExplorer, so they're loaded from that script's syntax
 #   tree. Loading fails if a helper is missing or defined twice, which
 #   catches drift after a Toolkit sync instead of running stale copies.
 ###########################################################################
 
-$multitoolRoot = Join-Path $PSScriptRoot '../FinOpsMultitool'
-Import-Module (Join-Path $multitoolRoot 'FinOpsMultitool.psm1') -ErrorAction Stop
+$explorerRoot = Join-Path $PSScriptRoot '../FinOpsExplorer'
+Import-Module (Join-Path $explorerRoot 'FinOpsExplorer.psm1') -ErrorAction Stop
 
 $script:ForecastSharedHelpers = @(
     'Write-FinOpsConsole', 'Get-MenuWidth', 'Test-FinOpsRichConsole', 'Move-FinOpsCursorLine', 'Read-FinOpsAnswer',
@@ -28,7 +28,7 @@ $script:ForecastSharedHelpers = @(
     'Get-FinOpsTenantChoice', 'Step-FinOpsTenantPicker', 'Select-FinOpsTenant', 'Connect-FinOpsAzAccount',
     'Get-FinOpsContextTenantName', 'Get-FinOpsSignInFailure', 'Test-FinOpsSignInExpired', 'Request-FinOpsTenantSignIn'
 )
-$explorerScript = Join-Path $multitoolRoot 'Invoke-FinOpsMultitool.ps1'
+$explorerScript = Join-Path $explorerRoot 'Invoke-FinOpsExplorer.ps1'
 $parseErrors = $null
 $parseTokens = $null
 $explorerAst = [Management.Automation.Language.Parser]::ParseFile($explorerScript, [ref]$parseTokens, [ref]$parseErrors)

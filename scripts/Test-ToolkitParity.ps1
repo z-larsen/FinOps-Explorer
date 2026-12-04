@@ -25,10 +25,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $standaloneRoot = Split-Path $PSScriptRoot -Parent
 $toolkitPowerShell = Join-Path $ToolkitRoot 'src/powershell'
-$sourceRoot = Join-Path $toolkitPowerShell 'Private/FinOpsMultitool'
-$targetRoot = Join-Path $standaloneRoot 'Private/FinOpsMultitool'
+$sourceRoot = Join-Path $toolkitPowerShell 'Private/FinOpsExplorer'
+$targetRoot = Join-Path $standaloneRoot 'Private/FinOpsExplorer'
 if (-not (Test-Path -LiteralPath $sourceRoot -PathType Container)) {
-    throw 'ToolkitRoot must contain src/powershell/Private/FinOpsMultitool.'
+    throw 'ToolkitRoot must contain src/powershell/Private/FinOpsExplorer.'
 }
 
 $exceptions = @('README.md', 'assets/skeleton.pbit')
@@ -49,7 +49,7 @@ foreach ($relativePath in @($sourceFiles.Keys + $targetFiles.Keys | Sort-Object 
         $differences.Add("Missing or extra runtime file: $relativePath")
         continue
     }
-    if ($relativePath -eq 'Invoke-FinOpsMultitool.ps1') {
+    if ($relativePath -eq 'Invoke-FinOpsExplorer.ps1') {
         $sourceText = [IO.File]::ReadAllText($sourceFiles[$relativePath]).Replace("`r`n", "`n")
         $targetText = [IO.File]::ReadAllText($targetFiles[$relativePath]).Replace("`r`n", "`n")
         $overlays = @(
@@ -100,7 +100,7 @@ foreach ($relativePath in @($sourceFiles.Keys + $targetFiles.Keys | Sort-Object 
     }
 }
 
-$entryPoints = @('Public/Start-FinOpsExplorer.ps1', 'Public/Start-FinOpsMultitool.ps1')
+$entryPoints = @('Public/Start-FinOpsExplorer.ps1')
 foreach ($entryPoint in $entryPoints) {
     $sourceEntry = Join-Path $toolkitPowerShell $entryPoint
     $targetEntry = Join-Path $standaloneRoot $entryPoint

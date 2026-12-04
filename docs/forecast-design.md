@@ -22,19 +22,19 @@ The feature sits beside Explorer's runtime, not inside it, so syncs from the Fin
 |---|---|
 | `Private/FinOpsForecast/` | The forecast module: 20 PowerShell scripts, a module loader, and one C# reducer |
 | `Public/Start-FinOpsForecast.ps1` | Public entry point |
-| `Private/FinOpsMultitool/Invoke-FinOpsMultitool.ps1` | One 9-line hook after the banner that offers the forecast. Skipped for `-NonInteractive`, `-Scans`, and `-DataSource` |
+| `Private/FinOpsExplorer/Invoke-FinOpsExplorer.ps1` | One 9-line hook after the banner that offers the forecast. Skipped for `-NonInteractive`, `-Scans`, and `-DataSource` |
 | `scripts/Test-ToolkitParity.ps1` | Treats that hook as an allowed standalone overlay, next to the four version overlays |
 | `Tests/` | Pester 6 suite, synthetic data only |
 | `samples/forecast/` | Synthetic config and workload-mapping examples |
 
 ### What it reuses from Explorer
 
-- `FinOpsMultitool.psm1` helpers:
+- `FinOpsExplorer.psm1` helpers:
   - Storage listing and blob reads (`Get-StorageBlobList`, `Get-StorageBlobBytes`, `Get-ExportBlobSuffix`).
   - Export discovery (`Find-CostExport`, `Find-CostExportFromStorage`).
   - Private-directory creation (`New-FinOpsPrivateDirectory`).
   - Resource Manager calls with retry and throttle handling (`Invoke-AzRestMethodWithRetry`, `Get-ServerRetryDelay`, `Get-FinOpsArmEndpoint`), used only by the Cost Details source.
-- Explorer's console and report helpers. These are nested inside `Invoke-FinOpsMultitool`, so the module loads them from that script's syntax tree:
+- Explorer's console and report helpers. These are nested inside `Invoke-FinOpsExplorer`, so the module loads them from that script's syntax tree:
   - Sign-in and subscription picking (`Select-Subscription`).
   - Report folders and files (`New-FinOpsReportDirectory`, `Write-FinOpsReportFile`, `Assert-FinOpsReportPath`).
   - The CSV formula-injection guard (`ConvertTo-FinOpsExportCell`).

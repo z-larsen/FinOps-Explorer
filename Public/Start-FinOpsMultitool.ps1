@@ -3,11 +3,12 @@
 
 <#
     .SYNOPSIS
-    Backward-compatible entry point for FinOps Explorer.
+    Deprecated. Use Start-FinOpsExplorer.
 
     .DESCRIPTION
-    Start-FinOpsMultitool is retained for existing scripts and sessions. It accepts
-    the same parameters and forwards them to Start-FinOpsExplorer.
+    Start-FinOpsMultitool is deprecated and will be removed in a future release. It
+    accepts the same parameters, runs Start-FinOpsExplorer, and then shows a
+    deprecation warning. Update existing scripts to call Start-FinOpsExplorer.
 
     .PARAMETER SubscriptionId
     Optional subscription ID in the current tenant.
@@ -30,14 +31,12 @@
     .EXAMPLE
     Start-FinOpsMultitool -NonInteractive -Scans Get-OrphanedResources
 
-    Runs the same FinOps Explorer scan as Start-FinOpsExplorer with these options.
-
-    .LINK
-    https://aka.ms/ftk/Start-FinOpsMultitool
+    Runs Start-FinOpsExplorer with these options, and then warns that
+    Start-FinOpsMultitool is deprecated.
 #>
 function Start-FinOpsMultitool {
     [CmdletBinding()]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Compatibility wrapper for a read-only interactive scanner.')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Deprecated wrapper for a read-only interactive scanner.')]
     [OutputType([void])]
     param(
         [Parameter()]
@@ -69,5 +68,11 @@ function Start-FinOpsMultitool {
         . $explorerScript
     }
 
-    Start-FinOpsExplorer @PSBoundParameters
+    try {
+        Start-FinOpsExplorer @PSBoundParameters
+    }
+    finally {
+        # Warn afterward: the TUI clears the screen when it starts.
+        Write-Warning 'Start-FinOpsMultitool is deprecated and will be removed in a future release. Use Start-FinOpsExplorer instead.'
+    }
 }

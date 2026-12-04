@@ -223,10 +223,10 @@ Describe 'Forecast console' {
         Mock Find-CostExport -ModuleName FinOpsForecast {
             [pscustomobject]@{ Name = 'Daily'; Type = 'ActualCost'; Format = 'Csv'; ScopeKind = 'Subscription'; ScopeLabel = 'Example'; StorageResourceId = $storage; Container = 'exports'; RootFolder = 'Finance' }
         }
-        Mock Get-ExportStorageCandidates -ModuleName FinOpsMultitool { [pscustomobject]@{ Name = 'examplestorage'; ResourceId = $storage; SubId = '11111111-1111-1111-1111-111111111111' } }
-        Mock Invoke-AzRestMethodWithRetry -ModuleName FinOpsMultitool { [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @(@{ name = 'exports' }) } | ConvertTo-Json -Depth 5) } }
-        Mock Get-PlainAccessToken -ModuleName FinOpsMultitool { 'synthetic-token' }
-        Mock Get-StorageBlobList -ModuleName FinOpsMultitool {
+        Mock Get-ExportStorageCandidates -ModuleName FinOpsExplorer { [pscustomobject]@{ Name = 'examplestorage'; ResourceId = $storage; SubId = '11111111-1111-1111-1111-111111111111' } }
+        Mock Invoke-AzRestMethodWithRetry -ModuleName FinOpsExplorer { [pscustomobject]@{ StatusCode = 200; Content = (@{ value = @(@{ name = 'exports' }) } | ConvertTo-Json -Depth 5) } }
+        Mock Get-PlainAccessToken -ModuleName FinOpsExplorer { 'synthetic-token' }
+        Mock Get-StorageBlobList -ModuleName FinOpsExplorer {
             @{ Listed = $true; Blobs = @(
                     [pscustomobject]@{ Name = 'Finance/Daily/20260901-20260930/run/part_0_0001.csv'; LastModified = [datetime]'2026-10-01' }
                     [pscustomobject]@{ Name = 'finance/daily/20260901-20260930/run/part_0_0001.csv'; LastModified = [datetime]'2026-10-01' }

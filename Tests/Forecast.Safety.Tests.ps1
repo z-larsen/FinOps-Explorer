@@ -7,7 +7,7 @@ param()
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Forecast.TestHelpers.ps1')
     $script:ForecastFiles = @(Get-ChildItem -Path (Join-Path $script:RepoRoot 'Private/FinOpsForecast') -Filter '*.ps*1') + (Get-Item (Join-Path $script:RepoRoot 'Public/Start-FinOpsForecast.ps1'))
-    $script:ExplorerScript = Join-Path $script:RepoRoot 'Private/FinOpsMultitool/Invoke-FinOpsMultitool.ps1'
+    $script:ExplorerScript = Join-Path $script:RepoRoot 'Private/FinOpsExplorer/Invoke-FinOpsExplorer.ps1'
 
     function Get-TestAst { param([string]$Path) [Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$null) }
 }
@@ -203,7 +203,7 @@ Describe 'FinOps Explorer integration' {
 
     It 'Stays in parity with the FinOps Toolkit runtime' {
         $toolkit = if ($env:FINOPS_TOOLKIT_ROOT) { $env:FINOPS_TOOLKIT_ROOT } else { Join-Path (Split-Path (Split-Path $script:RepoRoot -Parent) -Parent) 'FinOps Toolkit' }
-        if (-not (Test-Path -LiteralPath (Join-Path $toolkit 'src/powershell/Private/FinOpsMultitool'))) {
+        if (-not (Test-Path -LiteralPath (Join-Path $toolkit 'src/powershell/Private/FinOpsExplorer'))) {
             Set-ItResult -Skipped -Because 'no FinOps Toolkit checkout was found; set FINOPS_TOOLKIT_ROOT to run the parity check'
             return
         }
