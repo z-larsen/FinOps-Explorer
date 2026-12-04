@@ -489,26 +489,35 @@ src
     }
 
     # -- 5: Purchase recommendations ----------------------------------------
+    # A subscription that shows resources but no compute is skipped. One that shows no resources at all
+    # may be one the account can't read, so it still gets requests.
     $eligibleSubs = @($Subscriptions | Where-Object { -not (Get-ReservationIneligibleOffer -Subscription $_) })
     $computeSubs = $null
+    $seenSubs = $null
     if ($eligibleSubs.Count -gt 0) {
         try {
             $computeSubs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $seenSubs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $types = ($script:SavingsPlanComputeTypes | ForEach-Object { "'$_'" }) -join ', '
             $ids = @($eligibleSubs | ForEach-Object { [string]$_.Id })
             for ($offset = 0; $offset -lt $ids.Count; $offset += 500) {
                 $chunk = @($ids[$offset..([math]::Min($offset + 499, $ids.Count - 1))])
-                $inventory = Search-AzGraphSafe -Query "resources | where type in~ ($types) | summarize count() by subscriptionId" -Subscription $chunk -First 1000 -All
+                $inventory = Search-AzGraphSafe -Query "resources | summarize resources = count(), compute = countif(type in~ ($types)) by subscriptionId" -Subscription $chunk -First 1000 -All
                 if ($null -eq $inventory -or $null -eq $inventory.Data) { throw 'Resource Graph response is unreadable.' }
-                foreach ($row in @($inventory.Data)) { [void]$computeSubs.Add([string]$row.subscriptionId) }
+                foreach ($row in @($inventory.Data)) {
+                    [void]$seenSubs.Add([string]$row.subscriptionId)
+                    if ([int]$row.compute -gt 0) { [void]$computeSubs.Add([string]$row.subscriptionId) }
+                }
             }
         }
         catch {
             $computeSubs = $null
+            $seenSubs = $null
             Write-Host "    Couldn't read the compute inventory, so every subscription gets a recommendation request: $($_.Exception.Message)" -ForegroundColor DarkGray
         }
     }
-    $recSubs = @($eligibleSubs | Where-Object { $null -eq $computeSubs -or $computeSubs.Contains([string]$_.Id) })
+    $recSubs = @($eligibleSubs | Where-Object { $null -eq $computeSubs -or $computeSubs.Contains([string]$_.Id) -or -not $seenSubs.Contains([string]$_.Id) })
+    $unseen = if ($seenSubs) { @($recSubs | Where-Object { -not $seenSubs.Contains([string]$_.Id) }).Count } else { 0 }
     $recRequests = [System.Collections.Generic.List[hashtable]]::new()
     foreach ($term in @('P1Y', 'P3Y')) {
         foreach ($sub in $recSubs) {
@@ -521,7 +530,7 @@ src
         }
     }
     $skipped = $Subscriptions.Count - $recSubs.Count
-    Write-Host "    Reading savings plan recommendations: $(Format-SavingsPlanCount -Count $recRequests.Count -One 'request' -Many 'requests') for $(Format-SavingsPlanCount -Count $recSubs.Count -One 'subscription' -Many 'subscriptions')$(if ($billingScopes.Count) { " and $(Format-SavingsPlanCount -Count $billingScopes.Count -One 'billing scope' -Many 'billing scopes')" })$(if ($skipped -gt 0) { "; skipped $(Format-SavingsPlanCount -Count $skipped -One 'subscription' -Many 'subscriptions') with no compute or an offer that can't use savings plans" })." -ForegroundColor Gray
+    Write-Host "    Reading savings plan recommendations: $(Format-SavingsPlanCount -Count $recRequests.Count -One 'request' -Many 'requests') for $(Format-SavingsPlanCount -Count $recSubs.Count -One 'subscription' -Many 'subscriptions')$(if ($unseen -gt 0) { ", including $unseen with no resources your account can see" })$(if ($billingScopes.Count) { " and $(Format-SavingsPlanCount -Count $billingScopes.Count -One 'billing scope' -Many 'billing scopes')" })$(if ($skipped -gt 0) { "; skipped $(Format-SavingsPlanCount -Count $skipped -One 'subscription' -Many 'subscriptions') with no compute or an offer that can't use savings plans" })." -ForegroundColor Gray
     $recommendations = [System.Collections.Generic.List[pscustomobject]]::new()
     $recFailed = 0
     if ($recRequests.Count -gt 0) {
@@ -561,11 +570,14 @@ src
     $unused30 = if ($commitCurrency -and $unusedPlans.Count -gt 0) { [math]::Round(($unusedPlans | Measure-Object UnusedCost30Day -Sum).Sum, 2) } else { $null }
 
     # One option per scope counts toward totals. The 1- and 3-year terms are alternatives, and so is a
-    # second item Azure sometimes returns for the same subscription and term.
+    # second item Azure sometimes returns for the same subscription and term. Billing profiles can bill
+    # in different currencies, so amounts are only compared within one currency.
     $scopeKey = { param($Rec) if ($Rec.SubscriptionId) { 'subscription:' + ([string]$Rec.SubscriptionId).ToLowerInvariant() } else { 'shared:' + ([string]$Rec.Scope).ToLowerInvariant() } }
-    $bestByScope = @($recommendations | Where-Object { $null -ne $_.AnnualSavings } | Group-Object { & $scopeKey $_ } | ForEach-Object { $_.Group | Sort-Object AnnualSavings -Descending | Select-Object -First 1 })
+    $bestByScope = @($recommendations | Where-Object { $null -ne $_.AnnualSavings } | Group-Object { "$(& $scopeKey $_)|$([string]$_.Currency)" } | ForEach-Object { $_.Group | Sort-Object AnnualSavings -Descending | Select-Object -First 1 })
     foreach ($rec in $bestByScope) { $rec.Best = $true }
-    $bestShared = @($bestByScope | Where-Object { $_.Scope -like 'Shared:*' } | Sort-Object AnnualSavings -Descending | Select-Object -First 1)
+    $sharedBest = @($bestByScope | Where-Object { $_.Scope -like 'Shared:*' })
+    $sharedCurrencies = @($sharedBest | ForEach-Object { [string]$_.Currency } | Where-Object { $_ } | Select-Object -Unique)
+    $bestShared = if ($sharedCurrencies.Count -eq 1) { @($sharedBest | Where-Object { [string]$_.Currency -eq $sharedCurrencies[0] } | Sort-Object AnnualSavings -Descending | Select-Object -First 1) } else { @() }
     $bestSingle = @($bestByScope | Where-Object { $_.Scope -like 'Subscription:*' })
     $singleCurrency = @($bestSingle | ForEach-Object Currency | Select-Object -Unique)
     $singleTotal = if ($bestSingle.Count -gt 0 -and $singleCurrency.Count -eq 1) { [math]::Round(($bestSingle | Measure-Object AnnualSavings -Sum).Sum, 2) } else { $null }
@@ -601,10 +613,15 @@ src
         $unusedPct = if ($committed -gt 0) { [math]::Round(100 * $savings.UnusedCost / $committed, 1) } else { $null }
         & $addFinding $(if ($null -ne $unusedPct -and $unusedPct -gt 20) { 'Red' } else { 'Yellow' }) "Savings plans left $(& $money $savings.UnusedCost $savings.Currency) of commitment unused $(& $during $savings.Period)$(if ($null -ne $unusedPct) { ", $unusedPct% of the $(& $money $committed $savings.Currency) committed" }). This is from $($savings.Source) data; your account can't see which plans." 'Ask for the Savings plan reader role to see each plan''s utilization and scope. Then widen the scope of the underused plans, or check whether the usage they were sized for moved.' $savings.UnusedCost $savings.Currency
     }
-    $bestOverall = if ($bestShared.Count -gt 0) { $bestShared[0] } else { @($bestSingle | Sort-Object AnnualSavings -Descending | Select-Object -First 1)[0] }
+    $bestOverall = if ($bestShared.Count -gt 0) { $bestShared[0] }
+    elseif ($sharedBest.Count -eq 0 -and $singleCurrency.Count -eq 1) { @($bestSingle | Sort-Object AnnualSavings -Descending | Select-Object -First 1)[0] }
+    else { $null }
     if ($bestShared.Count -gt 0) {
         $b = $bestShared[0]
         & $addFinding 'Yellow' "A $($b.Term -replace 'P(\d)Y', '$1-year') shared savings plan at $(& $perHour $b.HourlyCommitment $b.Currency) would save about $(& $money $b.AnnualSavings $b.Currency) a year ($($b.SavingsPercent)% of eligible usage cost, $($b.CoveragePercent)% coverage)." "$($fixFirst)$(if ($fixFirst) { 'Then compare' } else { 'Compare' }) it with the reservation recommendations before you buy it in the Azure portal under Savings plans." $([math]::Round($b.AnnualSavings / 12, 2)) $b.Currency
+    }
+    elseif ($sharedCurrencies.Count -gt 1) {
+        & $addFinding 'Yellow' "Shared savings plan recommendations came back in $($sharedCurrencies.Count) currencies ($($sharedCurrencies -join ', ')), one for each billing scope, so they aren't ranked against each other." "$($fixFirst)Compare the best option for each billing scope in the recommendations table before you buy." $null $null
     }
     elseif ($singleTotal -gt 0) {
         & $addFinding 'Yellow' "Per-subscription savings plans would save about $(& $money $singleTotal $singleCurrency[0]) a year across $(Format-SavingsPlanCount -Count $bestSingle.Count -One 'subscription' -Many 'subscriptions'), using the best option in each." "$($fixFirst)A shared plan usually saves more; ask a billing reader to check the shared-scope recommendation." $([math]::Round($singleTotal / 12, 2)) $singleCurrency[0]
@@ -647,6 +664,9 @@ src
         Coverage              = $coverage
         BestRecommendation    = $bestOverall
         PerSubscriptionAnnualSavings = $singleTotal
+        # Whether a clean result can be claimed: every recommendation request was read, and every active plan's utilization is known.
+        RecommendationsChecked = ($recRequests.Count -gt 0 -and $recFailed -eq 0)
+        UtilizationComplete   = (@($activePlans | Where-Object { $null -eq $_.Utilization30Day }).Count -eq 0)
         SourcesRead           = @($sourcesRead)
         AccessGaps            = @($gaps)
         CoverageIncomplete    = ($gaps.Count -gt 0)

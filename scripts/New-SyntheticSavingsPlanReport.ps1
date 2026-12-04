@@ -71,8 +71,10 @@ $subscriptions = @(
     & $newSubscription 5 'Visual Studio Enterprise (sandbox)' 'MSDN_2014-09-01'
 )
 $subscriptionByKey = @{ Prod = $subscriptions[0]; Data = $subscriptions[1]; DevTest = $subscriptions[2]; Network = $subscriptions[3]; Sandbox = $subscriptions[4] }
-# Subscriptions with resources a savings plan can cover. The sandbox is skipped before this inventory runs.
+# Subscriptions with resources a savings plan can cover. Networking has resources but no compute, so it's
+# skipped. The sandbox is skipped before this inventory runs.
 $computeSubscriptionIds = @($subscriptions[0].Id, $subscriptions[1].Id, $subscriptions[2].Id)
+$inventorySubscriptionIds = @($subscriptions[0].Id, $subscriptions[1].Id, $subscriptions[2].Id, $subscriptions[3].Id)
 
 # -- Savings plans --------------------------------------------------------
 # Daily average utilization repeats each plan's three values, so the 30-day
@@ -342,15 +344,15 @@ $respond = {
     return & $fail 404
 }
 
-# Resource Graph: which subscriptions have resources a savings plan can cover.
+# Resource Graph: each subscription's resource count, and how many of them a savings plan can cover.
 $graph = {
     param([string]$Query, [string[]]$Subscription)
     $script:Fixture.Requests.Add("Resource Graph: $(($Query -replace '\s+', ' ').Trim())")
-    if ($Query -notmatch 'summarize count\(\) by subscriptionId') {
+    if ($Query -notmatch 'compute = countif\(') {
         $script:Fixture.Unexpected.Add("Resource Graph: $Query")
         return @{ Data = @() }
     }
-    @{ Data = @($Subscription | Where-Object { $_ -in $computeSubscriptionIds } | ForEach-Object { [pscustomobject]@{ subscriptionId = $_; count_ = 3 } }) }
+    @{ Data = @($Subscription | Where-Object { $_ -in $inventorySubscriptionIds } | ForEach-Object { [pscustomobject]@{ subscriptionId = $_; resources = 5; compute = $(if ($_ -in $computeSubscriptionIds) { 3 } else { 0 }) } }) }
 }
 
 # The hub rows as a KQL datatable, sent ahead of each hub query.

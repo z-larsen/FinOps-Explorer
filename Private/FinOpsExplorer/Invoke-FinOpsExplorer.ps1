@@ -3460,8 +3460,14 @@ function Invoke-FinOpsExplorer {
                     $guidanceItems = @(foreach ($finding in @($data.Findings | Where-Object { $_ })) {
                             @{ Severity = [string]$finding.Severity; Message = "$($finding.Finding) $($finding.NextStep)".Trim() }
                         })
+                    # A clean result needs every active plan's utilization and every recommendation request read.
                     if ($guidanceItems.Count -eq 0 -and $data.ActivePlanCount -gt 0) {
-                        $guidanceItems = @(@{ Severity = 'Green'; Message = 'Active savings plans used at least 95% of their commitment, none expire within 90 days without renewal, and no new plan is recommended.' })
+                        $healthy = 'Active savings plans used at least 95% of their commitment, and none expire within 90 days without renewal.'
+                        $guidanceItems = @(
+                            if (-not $data.UtilizationComplete) { @{ Severity = 'Yellow'; Message = 'Utilization couldn''t be read for every active savings plan, so this review isn''t complete.' } }
+                            elseif ($data.RecommendationsChecked) { @{ Severity = 'Green'; Message = "$healthy No new plan is recommended." } }
+                            else { @{ Severity = 'Yellow'; Message = "$healthy Recommendations couldn't be read for every scope, so whether a new plan would help isn't known." } }
+                        )
                     }
                     if ($data.PlanCount -gt 0 -or $data.BestRecommendation) {
                         $guidanceItems += @{ Severity = 'Yellow'; Message = 'Savings plans apply after reservations, to the usage with the highest discount first. Buy reservations for steady, specific VM sizes and a savings plan for the flexible rest.'; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/savings-plan/savings-plan-compute-overview' }
@@ -4964,13 +4970,14 @@ td > .trend:first-child { margin-left: 0; }
                         $htmlCols = @('Account', 'Agreement', 'Type', 'Country', 'Status')
                     }
                     'Get-BudgetHistory' {
-                        # Each month's actual spend is compared with the month before for the same budget.
+                        # Each month's actual spend is compared with the month before for the same budget, in the same currency.
                         $previousByBudget = @{}
                         $htmlRows = @($data) | Where-Object { $_ } | ForEach-Object {
-                            $budgetKey = "$($_.Subscription)|$($_.BudgetName)"
+                            $budgetKey = "$(if ($_.SubscriptionId) { $_.SubscriptionId } else { $_.Subscription })|$($_.BudgetName)"
                             $before = $previousByBudget[$budgetKey]
                             $changeHtml = ''
                             if ($before -and $null -ne $_.ActualSpend -and $null -ne $before.ActualSpend -and $before.MonthSort -and $_.MonthSort -and
+                                $_.Currency -and [string]$before.Currency -eq [string]$_.Currency -and
                                 [datetime]::ParseExact([string]$before.MonthSort, 'yyyy-MM', [cultureinfo]::InvariantCulture).AddMonths(1).ToString('yyyy-MM', [cultureinfo]::InvariantCulture) -eq [string]$_.MonthSort) {
                                 $budgetChange = Get-FinOpsChange -Current $_.ActualSpend -Previous $before.ActualSpend
                                 if ($budgetChange) { $changeHtml = ConvertTo-FinOpsTrendHtml -Change $budgetChange -Comparison "from $($before.Month)" }

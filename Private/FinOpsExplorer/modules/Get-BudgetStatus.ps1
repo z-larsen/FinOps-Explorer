@@ -485,7 +485,7 @@ function Get-BudgetHistory {
                 }
             }
             [void]$history.Add([PSCustomObject]@{
-                    Subscription = $budget.Subscription; BudgetName = $budget.BudgetName; Month = $month.ToString('MMM yyyy'); MonthSort = $key
+                    Subscription = $budget.Subscription; SubscriptionId = $subId; BudgetName = $budget.BudgetName; Month = $month.ToString('MMM yyyy'); MonthSort = $key
                     BudgetAmount = if ($budget.TimeGrain -eq 'Monthly') { $budgetAmount } else { $null }
                     ActualSpend = $actual; PctUsed = $pctUsed; Status = $status; Currency = $budget.Currency
                     Note = if ($rowReason) { $rowReason }
@@ -495,5 +495,5 @@ function Get-BudgetHistory {
         }
     }
 
-    return @($history | Sort-Object Subscription, BudgetName, MonthSort)
+    return @($history | Sort-Object Subscription, SubscriptionId, BudgetName, MonthSort)
 }

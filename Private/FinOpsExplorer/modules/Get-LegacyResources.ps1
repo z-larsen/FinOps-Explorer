@@ -39,15 +39,17 @@ $script:LegacyHoursPerMonth = 730
 # capacity growth restrictions, and modernization guidance" on Microsoft Learn.
 # ReservationsEnded: after this date, reservations for the series can't be bought
 # or renewed. Target: the size family the cost impact compares with (see
-# Get-LegacyVmTargetSize); empty when sizes don't map one to one.
+# Get-LegacyVmTargetSize); empty when sizes don't map one to one. PublicCloudOnly:
+# the retirement doesn't apply to Azure Government, Azure operated by 21Vianet, or
+# sovereign cloud regions.
 $script:LegacyVmSeries = & {
     $guide = 'https://learn.microsoft.com/azure/virtual-machines/sizes/lifecycle/retirement/retired-sizes-modernization-guide'
     $notice = 'https://learn.microsoft.com/azure/virtual-machines/sizes/lifecycle/retirement'
     $new = {
-        param([string]$Name, [string]$Pattern, [string]$Retires, [string]$Url, [string]$Replacement, [string]$Target, [string]$ReservationsEnded)
+        param([string]$Name, [string]$Pattern, [string]$Retires, [string]$Url, [string]$Replacement, [string]$Target, [string]$ReservationsEnded, [bool]$PublicCloudOnly)
         [pscustomobject]@{
             Name = $Name; Pattern = $Pattern; Retires = $Retires; Url = $Url; Replacement = $Replacement
-            Target = $(if ($Target) { $Target }); ReservationsEnded = $(if ($ReservationsEnded) { $ReservationsEnded })
+            Target = $(if ($Target) { $Target }); ReservationsEnded = $(if ($ReservationsEnded) { $ReservationsEnded }); PublicCloudOnly = $PublicCloudOnly
         }
     }
     $dTargets = 'Dsv5 or Dasv5, or the v6 and v7 D and E series'
@@ -58,15 +60,15 @@ $script:LegacyVmSeries = & {
     @(
         & $new 'Av1-series' 'Basic_A[0-4]|Standard_A[0-7]' '2024-08-31' "$notice/av1-series-retirement" 'a current series, such as Bsv2 or Dsv5'
         & $new 'Av2 and Amv2-series' 'Standard_A[1248]_v2|Standard_A[248]m_v2' '2028-11-15' $guide 'Bsv2, Dsv5, or Esv5' '' '2026-07-01'
-        & $new 'Bv1-series' 'Standard_B\d+(ls|s|ms)' '2028-11-15' $guide 'Bsv2 or Basv2' 'Bsv2' '2026-07-01'
+        & $new 'Bv1-series' 'Standard_B\d+(ls|s|ms)' '2028-11-15' $guide 'Bsv2, Basv2, Dlsv5, or Dlsv6' 'Bsv2' '2026-07-01'
         & $new 'D-series' 'Standard_D\d+' '2028-05-01' $guide $dTargets 'DsEsv5' '2026-07-01'
         & $new 'Ds-series' 'Standard_DS\d+' '2028-05-01' $guide $dTargets 'DsEsv5' '2026-07-01'
         & $new 'Dv2-series' 'Standard_D\d+_v2(_Promo)?' '2028-05-01' $guide $dTargets 'DsEsv5' '2026-07-01'
         & $new 'Dsv2-series' 'Standard_DS\d+(-\d+)?_v2(_Promo)?' '2028-05-01' $guide $dTargets 'DsEsv5' '2026-07-01'
-        & $new 'Dv3-series' 'Standard_D\d+_v3' '2029-11-15' $guide 'Dv5, or the v6 and v7 D series' 'SameV5' '2026-07-01'
-        & $new 'Dsv3-series' 'Standard_D\d+s_v3' '2029-11-15' $guide 'Dsv5, or the v6 and v7 D series' 'SameV5' '2026-07-01'
-        & $new 'Ev3-series' 'Standard_E\d+i?_v3' '2029-11-15' $guide 'Ev5, or the v6 and v7 E series' 'SameV5' '2026-07-01'
-        & $new 'Esv3-series' 'Standard_E\d+(-\d+)?i?s_v3' '2029-11-15' $guide 'Esv5, or the v6 and v7 E series' 'SameV5' '2026-07-01'
+        & $new 'Dv3-series' 'Standard_D\d+_v3' '2029-11-15' $guide 'Dv5, or the v6 and v7 D series' 'SameV5' '2026-07-01' $true
+        & $new 'Dsv3-series' 'Standard_D\d+s_v3' '2029-11-15' $guide 'Dsv5, or the v6 and v7 D series' 'SameV5' '2026-07-01' $true
+        & $new 'Ev3-series' 'Standard_E\d+i?_v3' '2029-11-15' $guide 'Ev5, or the v6 and v7 E series' 'SameV5' '2026-07-01' $true
+        & $new 'Esv3-series' 'Standard_E\d+(-\d+)?i?s_v3' '2029-11-15' $guide 'Esv5, or the v6 and v7 E series' 'SameV5' '2026-07-01' $true
         & $new 'F-series' 'Standard_F\d+' '2028-11-15' $guide $fTargets 'Dlsv5' '2026-07-01'
         & $new 'Fs-series' 'Standard_F\d+s' '2028-11-15' $guide $fTargets 'Dlsv5' '2026-07-01'
         & $new 'Fsv2-series' 'Standard_F\d+s_v2' '2028-11-15' $guide $fTargets 'Dlsv5' '2026-07-01'
@@ -212,6 +214,8 @@ resources
         $state = ([string]$row.powerState) -replace '^PowerState/', ''
         if ($row.vhd) { $found.Add(@{ Kind = 'Unmanaged'; Row = $row; State = $state }) }
         $series = @($script:LegacyVmSeries | Where-Object { $size -match "^(?:$($_.Pattern))$" } | Select-Object -First 1)
+        # Azure Government and Azure operated by 21Vianet region names.
+        if ($series.Count -gt 0 -and $series[0].PublicCloudOnly -and ([string]$row.location) -match '^(?i)(usgov|usdod|usnat|ussec|china)') { $series = @() }
         if ($series.Count -gt 0) { $found.Add(@{ Kind = 'VmSize'; Row = $row; Size = $size; Series = $series[0]; ScaleSet = [bool]$row.isScaleSet; State = $state; Target = $null }) }
     }
     Write-Host "    Retiring VM and scale set sizes: $(@($found | Where-Object { $_.Kind -eq 'VmSize' }).Count). VMs on unmanaged disks: $(@($found | Where-Object { $_.Kind -eq 'Unmanaged' }).Count)" -ForegroundColor Gray
