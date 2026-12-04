@@ -24,13 +24,53 @@ replace their ingestion pipelines or monitor the environment between runs.
 
 ## What's new
 
-Updated November 23, 2026.
+Updated December 3, 2026.
 
+- **Faster Reservation Advice.** The scan used to ask the Consumption API
+  about all 15 reservation types in every subscription, one request at a time.
+  For 100 subscriptions, that's 1,500 requests. Now it skips subscriptions
+  whose offer type doesn't get reservation discounts, such as Visual Studio,
+  and resource types that Resource Graph doesn't find in a subscription. The
+  rest go out four at a time, and a throttled request waits as long as Azure
+  asks before it tries again. If Cost Management asks for more than two
+  minutes, Explorer stops sending the requests still waiting instead of
+  repeating calls that can't succeed. The run screen reports progress about
+  every 30 seconds, with the time left based on the requests already answered,
+  and the report notes how many requests were skipped.
+- **Faster Anomaly Alerts.** Each subscription's alerts and alert rules are read
+  four requests at a time instead of one after another.
+- **Orphan costs from the hub.** With a FinOps hub as the cost source, Orphaned
+  Resources reads orphan costs from the hub instead of sending one Cost
+  Management query per subscription. With hub storage, it reads only the latest
+  month in the loaded rows, so it doesn't add in an earlier month's charges.
+  Orphans in subscriptions the hub doesn't cover show no cost, and the report
+  says how many.
+- **See which scans take longest.** The report's **Scan status** table and
+  `ScanSummary.txt` show how long each scan took, and the run screen names the
+  three slowest when it finishes. Loading a hub or an export happens before the
+  scans that read it, so those lists show the load as its own entry.
+- **Each scan shows its source.** The scan menu lists where each scan reads
+  its data: **hub**, **hub + live API**, **export**, **live API**, or **not
+  available**. When selected scans make live API calls, the menu and the run
+  screen say how many, and how many of those call Cost Management or billing
+  APIs, which take the longest. With hub storage, Cost Data's forecast now comes
+  from Cost Management only when Cost Data runs. See
+  [Choose your cost data source](#choose-your-cost-data-source).
+- **Hub subscriptions without cost rows don't stop the run.** Selected
+  subscriptions with no hub cost rows, such as Visual Studio subscriptions
+  billed outside your enrollment, are listed as having no hub cost data
+  instead of stopping Cost Data, Resource Costs, and Cost by Tag. They're never
+  counted as zero.
 - **New name.** This repository is now
   [z-larsen/FinOps-Explorer](https://github.com/z-larsen/FinOps-Explorer), and
   reports and messages say "FinOps Explorer." GitHub redirects links that use
   the old `FinOps-Explorer-TUI` name. To point an existing clone at the new
   name, run `git remote set-url origin https://github.com/z-larsen/FinOps-Explorer.git`.
+- **Internal names follow the Toolkit rename.** The command is
+  `Start-FinOpsExplorer` and the runtime folder is `Private/FinOpsExplorer`.
+  `Start-FinOpsMultitool` still works but is deprecated. The Parquet reader
+  keeps its cache under `FinOpsToolkit\Explorer\parquet` and downloads a new
+  copy the first time it runs.
 - **Faster Idle VMs scans.** The scan reads Azure Monitor metrics for up to 50
   VMs in one request, grouped by subscription and region, instead of one request
   per VM. The batch read needs Monitoring Reader on the subscription and runs
@@ -51,7 +91,7 @@ Updated November 23, 2026.
   all. Explorer still reads export definitions first.
 - **Live API scans with exports.** When you choose a CSV export, the 15 scans it
   supports are selected by default. The other 11, such as budgets and
-  commitments, are marked **(live API)** in the menu; select them to gather that
+  commitments, are marked **live API** in the menu; select them to gather that
   context live. The report labels each one.
 - **No more guessed export types.** An export found only in storage whose
   folder name doesn't show its type is listed as **type checked when read**,
@@ -63,10 +103,6 @@ Updated November 23, 2026.
 ## Startup screen
 
 ![FinOps Explorer startup with the banner and a prompt to choose between scans and the pre-credit forecast.](docs/images/finops-explorer-startup.png)
-
-## Workflow
-
-![FinOps Explorer workflow: authenticate, set scope, choose a data source, collect read-only scan results, interpret findings, and export reports locally.](docs/images/finops-explorer-workflow.png)
 
 ## Download
 
@@ -169,12 +205,35 @@ Azure Monitor, Advisor, and Azure Policy. `Export` reads ActualCost or FOCUS
 BilledCost CSV data for cost totals, resource costs, cost by tag, and the months
 present in the selected run. Inventory and metrics scans still query Azure.
 Scans that need Cost Management or billing APIs, such as budgets, commitments,
-anomalies, and contract details, appear in the scan menu marked **(live API)**
-and are off by default. Select them to gather that context live alongside the
-export; the report labels each one. Export failures never switch to live costs.
+anomalies, and contract details, are off by default. Select them to gather that
+context live alongside the export; the report labels each one. Export failures
+never switch to live costs.
 Explorer takes the dataset type from the chosen run's `manifest.json` when it
 names one, and otherwise from the export definition. A usage-only or amortized
 export is rejected, and the message says why.
+
+The scan menu shows where each scan reads its data:
+
+| Label | Meaning |
+|---|---|
+| **hub** | Reads the FinOps hub you chose. |
+| **hub + live API** | Reads the hub, then calls Azure while the scan runs. With hub storage, Cost Data adds this month's forecast from Cost Management. |
+| **export** | Reads the Cost Management export you chose. |
+| **live API** | Calls Azure while the scan runs, even when a hub or an export is your cost source. |
+| **not available** | The chosen source can't run it, so it starts unchecked. AI Workload Metrics with a Kusto hub is one example. |
+
+With a Kusto hub, only Cost Data, Resource Costs, and Cost by Tag read the hub;
+every other scan makes live API calls. Hub storage also supplies Tag Inventory,
+Tag Recommendations, and AI Workload Metrics. Loading hub storage runs two
+quick Resource Graph queries to count tagged resources, and AI Workload Metrics
+runs one to find AI resources. Orphaned Resources still finds orphans live in
+Resource Graph, but it reads their costs from the hub. If the hub can't supply
+them, it queries Cost Management instead. When selected scans make
+live API calls, the menu and the run screen say how many, and how many of those
+call Cost Management or billing APIs. Azure limits how often those APIs can be
+called, so across many subscriptions those scans take the longest. To finish
+sooner, clear scans you don't need or select fewer subscriptions. The report's
+**Scan status** table and `ScanSummary.txt` show how long each scan took.
 There is no local input-file parameter; `-OutputPath` sets the report destination.
 
 To skip Hub detection and look for ordinary exports directly, run
@@ -205,14 +264,20 @@ reader to be considered, with the existing size and reachability warnings.
 The scan runner keeps the selected storage path without rediscovering a provider.
 Explicit Kusto endpoints and failed Kusto cost queries never silently switch sources.
 
+Selected subscriptions with no Hub cost rows for the reporting month, such as
+Visual Studio subscriptions billed outside your enrollment or billing account,
+don't stop the Hub cost views. Cost totals, resource costs, and cost by tag
+report the subscriptions that have rows. The report lists the others as having
+no Hub cost data and marks those scans as limited; it never counts them as zero.
+The Hub cost views fail only when none of the selected subscriptions has rows,
+or when amounts, charge dates, or currencies don't pass validation.
+
 ## Run a scan from start to finish
 
 Prepare the session once, follow the path for your data source, and finish with
 [Review and share the results](#review-and-share-the-results). These examples
 use one subscription so you can check access and data coverage before expanding
 the scope. They don't create a hub, configure an export, or change Azure resources.
-
-![Scan selection menu grouped by category, with 25 of 26 scans selected and Billing Structure left off by default.](docs/images/finops-explorer-select-scans.png)
 
 ![Scans running in the terminal with a progress bar, per-scan result counts, and elapsed time for each module.](docs/images/finops-explorer-running-scans.png)
 
@@ -298,11 +363,14 @@ These summaries use `BilledCost` and a window anchored to the latest month in
 the database, so check dates rather than assuming the results cover today.
 Resource results are limited to the top 500 rows returned by this query path.
 
-Other scans can still call live Azure APIs. The Kusto cost summary doesn't
-include a forecast, and the AI Workload Metrics scan isn't supported on this
-Kusto path. Use a separate API run when you need those results. A query failure
-against the selected Kusto endpoint is reported as a failure, not silently
-replaced with API costs.
+Other scans call live Azure APIs, and the scan menu marks them **live API**.
+Orphaned Resources reads its orphan costs from the same Kusto database, for the
+same month, instead of querying Cost Management for each subscription.
+The Kusto cost summary doesn't include a forecast, and the AI Workload Metrics
+scan isn't supported on this Kusto path, so it starts unchecked and is marked
+**not available**. Use a separate API run when you need those results. A query
+failure against the selected Kusto endpoint is reported as a failure, not
+silently replaced with API costs.
 
 ### Read a storage-only FinOps hub
 
@@ -397,7 +465,7 @@ Parquet.
 only the chosen export's rows for your selected subscriptions. Inventory and
 metrics scans, such as Idle VMs, still query Azure. The 11 scans that need
 Cost Management or billing APIs, such as Budget Status and Reservation Advice,
-are marked **(live API)** and off by default. Select them in the menu, or name
+are marked **live API** and off by default. Select them in the menu, or name
 them in `-Scans`, to run them live. `-Scans All` keeps the export default. The
 report marks each live scan, and the cost-source line lists them. If the export
 can't be read, the cost scans report an error; the TUI never fills the gap with
@@ -453,8 +521,6 @@ for the selected scope, without deploying ingestion infrastructure. Run time
 depends on the selected scans, scope, access, and service throttling.
 
 ## Review and share the results
-
-![Cost by tag results in the terminal, with per-tag spend, untagged totals, FinOps KPIs, and allocation guidance, using fictional tag values.](docs/images/finops-explorer-scan-results.png)
 
 Want to see the output before running anything? [Browse a complete sample export](samples/scan-export)
 with the HTML report, per-scan CSVs, and the text summary. That data is synthetic.
@@ -720,6 +786,13 @@ Azure responses, PSScriptAnalyzer, and the parity comparison against a local
 Toolkit checkout. Those tests aren't part of this snapshot, and none of these
 checks establish live Azure behavior. The batched metrics read applies only to
 the Azure public cloud.
+
+The December 2026 updates to Reservation Advice, Anomaly Alerts, hub orphan
+costs, scan sources, and run times have unit tests that use synthetic data and
+mocked Azure responses. Breaking each change on purpose made a test fail,
+PSScriptAnalyzer found nothing, and the hub orphan-cost query matched a local
+Kusto hub. Those tests aren't part of this snapshot, and none of these checks
+establish live Azure behavior.
 
 ### Keep the runtime in parity
 
