@@ -319,10 +319,12 @@ function Invoke-AzRestMethodWithRetry {
 
 # Sends independent requests a few at a time through the shared runspace pool and
 # sets each request's Response, in the shape Invoke-AzRestMethodWithRetry returns.
-# A throttled (429) or server-error answer is retried one request at a time through
-# Invoke-AzRestMethodWithRetry, so its backoff and throttle-window rules still
-# apply, and the answer's delay counts from when it arrived. Each request is a
-# hashtable with Path, and optionally Method (default GET) and Payload.
+# After a throttled (429) answer, no new request starts until the delay it asked for
+# has passed, up to MaxRetryWaitSeconds. Throttled and server-error answers are then
+# retried one request at a time through Invoke-AzRestMethodWithRetry, so its backoff
+# and throttle-window rules still apply, and the answer's delay counts from when it
+# arrived. Each request is a hashtable with Path, and optionally Method (default
+# GET) and Payload.
 function Invoke-AzRestMethodParallel {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Requests,
@@ -342,8 +344,10 @@ function Invoke-AzRestMethodParallel {
 
     $running = [System.Collections.Generic.List[hashtable]]::new()
     $retries = [System.Collections.Generic.List[hashtable]]::new()
+    # After a throttled answer, no new request starts until the wait it asked for has passed.
+    $pauseUntil = [datetime]::MinValue
     while ($queue.Count -gt 0 -or $running.Count -gt 0) {
-        while ($running.Count -lt $ThrottleLimit -and $queue.Count -gt 0) {
+        while ($running.Count -lt $ThrottleLimit -and $queue.Count -gt 0 -and [datetime]::UtcNow -ge $pauseUntil) {
             $request = $queue.Dequeue()
             # As in Invoke-AzRestMethodWithRetry, a request sent while a throttle window is open
             # only draws another 429. That includes a window an earlier answer in this call opened.
@@ -400,6 +404,12 @@ function Invoke-AzRestMethodParallel {
                 Register-CostMgmtThrottle -Key $throttleKey -Seconds $serverDelay
                 $job.Request.Response = $response
                 continue
+            }
+            if ($isThrottled) {
+                # Without a stated delay, wait as long as the first retry of a 429 would.
+                $wait = [math]::Min($(if ($serverDelay -ge 0) { $serverDelay } else { 10 }), $MaxRetryWaitSeconds)
+                $resume = $arrivedUtc.AddSeconds($wait)
+                if ($resume -gt $pauseUntil) { $pauseUntil = $resume }
             }
             $retries.Add(@{ Request = $job.Request; Response = $response; ArrivedUtc = $arrivedUtc })
         }

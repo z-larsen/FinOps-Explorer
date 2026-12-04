@@ -1268,7 +1268,8 @@ function ConvertTo-ResourceCostsFromHub {
 
 # Actual cost of named resources from loaded hub rows, in the shape
 # Get-FOHubResourceCostsById returns. Like that query, it reads only the latest
-# month in the rows, so an earlier month's charges aren't added in.
+# month in the rows that has ended, so neither a month in progress nor an
+# earlier month's charges are added in.
 function ConvertTo-ResourceCostMapFromHub {
     [CmdletBinding()]
     param(
@@ -1281,7 +1282,8 @@ function ConvertTo-ResourceCostMapFromHub {
     foreach ($id in $ResourceIds) { if ($id) { [void]$wanted.Add(([string]$id).ToLowerInvariant()) } }
     $costSchema = Get-HubCostSchema -HubData $HubData
     if ($null -eq $costSchema.PeriodEnd) { throw 'Some hub rows have no readable charge date, so the month of their costs is unknown.' }
-    $month = [datetime]::new($costSchema.PeriodEnd.Year, $costSchema.PeriodEnd.Month, 1)
+    $month = Get-HubCompleteMonth -PeriodEnd $costSchema.PeriodEnd
+    $monthEnd = $month.AddMonths(1)
     $props = $HubData[0].PSObject.Properties.Name
     $covered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $costs = @{}
@@ -1290,7 +1292,10 @@ function ConvertTo-ResourceCostMapFromHub {
     foreach ($row in $HubData) {
         $rawDate = Get-HubRowValue -Row $row -Props $props -Names @('ChargePeriodStart', 'Date', 'UsageDate', 'UsageDateTime')
         $dateKey = [string]$rawDate
-        if (-not $inMonth.ContainsKey($dateKey)) { $inMonth[$dateKey] = (ConvertTo-HubChargeDate -Value $rawDate) -ge $month }
+        if (-not $inMonth.ContainsKey($dateKey)) {
+            $chargeDate = ConvertTo-HubChargeDate -Value $rawDate
+            $inMonth[$dateKey] = $chargeDate -ge $month -and $chargeDate -lt $monthEnd
+        }
         if (-not $inMonth[$dateKey]) { continue }
         [void]$covered.Add((Get-FinOpsHubRowSubscriptionId $row))
         $resourceId = [string](Get-HubRowValue -Row $row -Props $props -Names @('ResourceId', 'x_ResourceId'))
@@ -1299,6 +1304,8 @@ function ConvertTo-ResourceCostMapFromHub {
         if (-not $costs.ContainsKey($key)) { $costs[$key] = [pscustomobject]@{ Amount = 0.0; Currency = $costSchema.Currency } }
         $costs[$key].Amount += Get-HubCostValue -Row $row -Column $costSchema.CostColumn
     }
+    # Like the Kusto query, no rows in the month is an error, so the caller can use Cost Management instead.
+    if ($covered.Count -eq 0) { throw "The hub rows have no charges in $($month.ToString('MMM yyyy', [cultureinfo]::InvariantCulture)), the latest month that has ended." }
     foreach ($cost in $costs.Values) { $cost.Amount = [math]::Round($cost.Amount, 2) }
     return @{
         Costs                  = $costs
@@ -1306,6 +1313,19 @@ function ConvertTo-ResourceCostMapFromHub {
         MissingSubscriptionIds = @($SubscriptionIds | Where-Object { $_ -and -not $covered.Contains([string]$_) })
         Source                 = 'Storage'
     }
+}
+
+# The month a hub's monthly amounts come from: the latest month in the data that
+# has ended. A month still in progress would give a month-to-date amount, so the
+# month before it is used instead.
+function Get-HubCompleteMonth {
+    param([Parameter(Mandatory)][datetime]$PeriodEnd)
+
+    $month = [datetime]::new($PeriodEnd.Year, $PeriodEnd.Month, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+    $now = [datetime]::UtcNow
+    $current = [datetime]::new($now.Year, $now.Month, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+    if ($month -ge $current) { return $current.AddMonths(-1) }
+    return $month
 }
 
 # A hub row's charge date in UTC, read the way Get-HubCostSchema reads it. Throws
@@ -1319,7 +1339,9 @@ function ConvertTo-HubChargeDate {
 }
 
 # A hub holds actual cost only. A month that has ended needs no forecast; the
-# current month's forecast comes from Cost Management, not from hub data.
+# current month's forecast comes from Cost Management, not from hub data. A
+# month counts as complete only when the hub has data through its last day;
+# data that stops earlier means the hub is behind, so the gap stays visible.
 function Get-HubForecastStatus {
     param([AllowNull()][object]$PeriodEnd)
 
@@ -1327,8 +1349,10 @@ function Get-HubForecastStatus {
     try { $end = ConvertTo-HubChargeDate -Value $PeriodEnd }
     catch { return 'Unavailable' }
     $now = [datetime]::UtcNow
-    if ($end -lt [datetime]::new($now.Year, $now.Month, 1, 0, 0, 0, [System.DateTimeKind]::Utc)) { return 'Month complete' }
-    return 'Not in hub data'
+    $month = [datetime]::new($end.Year, $end.Month, 1, 0, 0, 0, [System.DateTimeKind]::Utc)
+    if ($month -ge [datetime]::new($now.Year, $now.Month, 1, 0, 0, 0, [System.DateTimeKind]::Utc)) { return 'Not in hub data' }
+    if ($end.Date -ge $month.AddMonths(1).AddDays(-1)) { return 'Month complete' }
+    return 'Unavailable'
 }
 
 # Helper: pick the first present/non-empty property from a row.

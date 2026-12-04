@@ -76,8 +76,8 @@
     Connect-AzAccount before running. Reports are saved automatically even when OutputPath is omitted.
 
     .PARAMETER Accessible
-    Uses numbered prompts without clearing the screen or repainting menu rows, even in a
-    console that supports them. Stays in the signed-in tenant; sign in separately to change tenants.
+    Uses numbered prompts, including the tenant list, without clearing the screen or repainting
+    menu rows, even in a console that supports them.
     NonInteractive takes precedence and disables all prompts when both switches are supplied.
 
     .EXAMPLE

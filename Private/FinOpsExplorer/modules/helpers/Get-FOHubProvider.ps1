@@ -65,13 +65,19 @@ function Get-FOHubAnchorLet {
     # month IS the current month, so this matches the storage reader; on stale or
     # historical data (e.g. a demo/ftklocal dataset) it still returns the newest
     # available months instead of an empty calendar-month window.
+    # -CompleteMonth anchors to the latest month that has ended instead, so a
+    # monthly amount isn't a month-to-date one.
+    param([switch]$CompleteMonth)
+    if ($CompleteMonth) { return 'let _anchor = toscalar(Costs | summarize x = startofmonth(max(ChargePeriodStart)) | project x = iff(x >= startofmonth(now()), startofmonth(now(), -1), x));' }
     return 'let _anchor = toscalar(Costs | summarize x = startofmonth(max(ChargePeriodStart)) | project x);'
 }
 
 function Get-FOHubWindowClause {
-    # Trailing N calendar months ending at the latest data month (_anchor).
-    param([int]$Months = 1)
+    # Trailing N calendar months ending at the latest data month (_anchor). With
+    # -CompleteMonth, rows after the anchor month (the month in progress) are left out.
+    param([int]$Months = 1, [switch]$CompleteMonth)
     $back = [math]::Max(0, $Months - 1)
+    if ($CompleteMonth) { return "| where isnull(ChargePeriodStart) or (ChargePeriodStart >= datetime_add('month', -$back, _anchor) and ChargePeriodStart < datetime_add('month', 1, _anchor))" }
     return "| where isnull(ChargePeriodStart) or ChargePeriodStart >= datetime_add('month', -$back, _anchor)"
 }
 
@@ -121,7 +127,9 @@ function Invoke-FOHubCostQuery {
         [Parameter(Mandatory)][string]$Query,
         [string[]]$SubscriptionIds,
         [int]$Months = 1,
-        [hashtable]$Coverage
+        [hashtable]$Coverage,
+        # Read the latest month that has ended, for amounts reported as monthly.
+        [switch]$CompleteMonth
     )
 
     $scope = Get-FOHubScopeClause -SubscriptionIds $SubscriptionIds
@@ -131,9 +139,9 @@ function Invoke-FOHubCostQuery {
     # Set difference is case-sensitive; extracted IDs must match the normalized GUIDs.
     # Months are returned as text so the client's time zone can't shift them.
     $validatedQuery = @"
-$(Get-FOHubAnchorLet)
+$(Get-FOHubAnchorLet -CompleteMonth:$CompleteMonth)
 let src = Costs
-$(Get-FOHubWindowClause -Months $Months)
+$(Get-FOHubWindowClause -Months $Months -CompleteMonth:$CompleteMonth)
 $scope
 | extend _cost = $($script:FOHubCostExpr), _sub = tolower(extract('([0-9a-fA-F-]{36})', 1, SubAccountId));
 let validation = src
@@ -305,7 +313,8 @@ src
 function Get-FOHubResourceCostsById {
     # Only resources with cost rows appear in Costs. MissingSubscriptionIds lists
     # selected subscriptions with no hub rows at all, so their resources' costs
-    # are unknown rather than zero.
+    # are unknown rather than zero. Costs come from the latest month that has
+    # ended, so they're a full month's cost like the Cost Management path.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][hashtable]$Provider,
@@ -320,11 +329,10 @@ function Get-FOHubResourceCostsById {
         $chunk = @($ids[$offset..([math]::Min($offset + 400, $ids.Count) - 1)])
         $query = @"
 src
-| extend _rid = tolower(ResourceId)
-| where _rid in (dynamic($(ConvertTo-Json -InputObject $chunk -Compress)))
-| summarize Cost = sum(_cost), Currency = take_any(BillingCurrency) by ResourceId = _rid
+| where ResourceId in~ (dynamic($(ConvertTo-Json -InputObject $chunk -Compress)))
+| summarize Cost = sum(_cost), Currency = take_any(BillingCurrency) by ResourceId = tolower(ResourceId)
 "@
-        $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Coverage $coverage
+        $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Coverage $coverage -CompleteMonth
         if (-not $r.Ok) { return @{ Error = $r.Error; Source = 'Kusto' } }
         foreach ($row in $r.Rows) {
             $costs[[string]$row.ResourceId] = [pscustomobject]@{

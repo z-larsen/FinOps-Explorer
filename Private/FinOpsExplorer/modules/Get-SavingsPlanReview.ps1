@@ -31,9 +31,12 @@ param()
 #                                    with compute, plus the shared scope when a
 #                                    billing reader role is available.
 #
-# Requests: 1 plan list, 1 per active plan, 2 per subscription with compute,
-# and 1 Resource Graph query per 500 subscriptions. Requests go out four at a
-# time; with a hub, cost is one Kusto query.
+# Requests: 1 billing account list, 1 billing profile list per MCA or MPA
+# account, 1 plan list (and 1 per billing account when a billing reader sees
+# no plans there), 1 per active plan, 2 per subscription with compute or with
+# no resources the account can see, 2 per billing scope, and 1 Resource Graph
+# query per 500 subscriptions. Recommendation requests go out four at a time;
+# with a hub, cost is one Kusto query.
 ###########################################################################
 
 $script:SavingsPlanComputeMeterCategories = @('Virtual Machines', 'Azure App Service', 'Container Instances', 'Azure Container Apps', 'Functions', 'Azure Spring Apps', 'Azure Dedicated Host')
@@ -348,7 +351,7 @@ src
     ComputeCost = sumif(coalesce(todouble(EffectiveCost), 0.0), _compute), Currency = take_any(BillingCurrency)
     by Kind = _kind, PlanId = tolower(CommitmentDiscountId)
 "@
-        $r = Invoke-FOHubCostQuery -Provider $HubProvider -Query $query -SubscriptionIds $subIds -Coverage $coverageInfo
+        $r = Invoke-FOHubCostQuery -Provider $HubProvider -Query $query -SubscriptionIds $subIds -Coverage $coverageInfo -CompleteMonth
         if ($r.Ok) {
             $period = if ($coverageInfo.LastMonth) { ([datetime]::ParseExact("$($coverageInfo.LastMonth)-01", 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)).ToString('MMM yyyy') } else { 'Latest hub month' }
             $currency = @($r.Rows | ForEach-Object { [string]$_.Currency } | Where-Object { $_ } | Select-Object -Unique)
@@ -365,12 +368,16 @@ src
             if ($props -notcontains 'CommitmentDiscountCategory' -or $props -notcontains 'ContractedCost' -or $props -notcontains 'EffectiveCost') { throw 'The hub rows have no commitment discount columns.' }
             $schema = Get-HubCostSchema -HubData $HubData
             if ($null -eq $schema.PeriodEnd) { throw 'Some hub rows have no readable charge date.' }
-            $month = [datetime]::new($schema.PeriodEnd.Year, $schema.PeriodEnd.Month, 1)
+            # The latest month that has ended, so the amounts are a full month's.
+            $month = Get-HubCompleteMonth -PeriodEnd $schema.PeriodEnd
+            $monthEnd = $month.AddMonths(1)
+            $monthRows = 0
             # Any row in the month shows the hub covers that subscription, whatever its charge type.
             $rowSubscriptions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
             $rows = foreach ($row in $HubData) {
                 $date = ConvertTo-HubChargeDate -Value (Get-HubRowValue -Row $row -Props $props -Names @('ChargePeriodStart', 'Date', 'UsageDate', 'UsageDateTime'))
-                if ($date -lt $month) { continue }
+                if ($date -lt $month -or $date -ge $monthEnd) { continue }
+                $monthRows++
                 $rowSubscription = Get-FinOpsHubRowSubscriptionId $row
                 if ($rowSubscription) { [void]$rowSubscriptions.Add($rowSubscription) }
                 if ([string](Get-HubRowValue -Row $row -Props $props -Names @('ChargeCategory')) -ne 'Usage') { continue }
@@ -386,6 +393,7 @@ src
                 [pscustomobject]@{ Kind = $kind; Cost = $effective; Contracted = (Get-HubCostValue -Row $row -Column 'ContractedCost'); ComputeCost = $(if ($compute) { $effective } else { 0.0 }); PlanId = ([string]$row.CommitmentDiscountId).ToLowerInvariant() }
             }
             $monthLabel = $month.ToString('MMM yyyy')
+            if ($monthRows -eq 0) { throw "The hub rows have no charges in $monthLabel, the latest month that has ended." }
             $measured = Measure-SavingsPlanHubCost -Rows @($rows) -Currency $schema.Currency -Period $monthLabel -Source 'FinOps hub'
             $savings = $measured.Savings; $coverage = $measured.Coverage; $byPlan = $measured.ByPlan
             [void]$sourcesRead.Add('FinOps hub')
@@ -665,7 +673,8 @@ src
         BestRecommendation    = $bestOverall
         PerSubscriptionAnnualSavings = $singleTotal
         # Whether a clean result can be claimed: every recommendation request was read, and every active plan's utilization is known.
-        RecommendationsChecked = ($recRequests.Count -gt 0 -and $recFailed -eq 0)
+        # Without a billing scope, the shared-scope recommendation isn't read, and a shared plan could still help.
+        RecommendationsChecked = ($recRequests.Count -gt 0 -and $recFailed -eq 0 -and $billingScopes.Count -gt 0)
         UtilizationComplete   = (@($activePlans | Where-Object { $null -eq $_.Utilization30Day }).Count -eq 0)
         SourcesRead           = @($sourcesRead)
         AccessGaps            = @($gaps)

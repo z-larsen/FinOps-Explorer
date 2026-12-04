@@ -3466,7 +3466,7 @@ function Invoke-FinOpsExplorer {
                         $guidanceItems = @(
                             if (-not $data.UtilizationComplete) { @{ Severity = 'Yellow'; Message = 'Utilization couldn''t be read for every active savings plan, so this review isn''t complete.' } }
                             elseif ($data.RecommendationsChecked) { @{ Severity = 'Green'; Message = "$healthy No new plan is recommended." } }
-                            else { @{ Severity = 'Yellow'; Message = "$healthy Recommendations couldn't be read for every scope, so whether a new plan would help isn't known." } }
+                            else { @{ Severity = 'Yellow'; Message = "$healthy Recommendations weren't read for every scope, so whether a new plan would help isn't known." } }
                         )
                     }
                     if ($data.PlanCount -gt 0 -or $data.BestRecommendation) {
@@ -3743,7 +3743,86 @@ function Invoke-FinOpsExplorer {
         catch { Write-Verbose "The spend trend is unavailable: $($_.Exception.Message)" }
 
         $exportDir = $null
-        $scanEvidence = @()
+        # Scan status comes from the results, not the saved files, so the run summary is right even when the report can't be written.
+        $selectedMods = @($Modules | Where-Object { $_.Selected })
+        $scanEvidence = @(foreach ($selectedMod in $selectedMods) {
+                $scanData = $Results[$selectedMod.Fn]
+                $notes = @(@($scanData.Note; $scanData.Reason; $scanData.CostIssue; $scanData.RateIssue; $scanData.AHBIssue; $scanData.Error) |
+                    Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+                $state = 'Data returned'
+                if ($Results.ContainsKey("_error_$($selectedMod.Fn)")) {
+                    $state = 'Failed'
+                    $notes = @([string]$Results["_error_$($selectedMod.Fn)"])
+                }
+                elseif (-not $scanData -or @($scanData).Count -eq 0 -or $scanData.HasData -contains $false) { $state = 'No data' }
+                if ($state -ne 'Failed' -and $Results['_source_Export'] -and $selectedMod.Fn -in @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag', 'Get-CostTrend')) {
+                    $notes += [string]$Results['_source_Export'].Note
+                    if ($Results['_source_Export'].CoverageIncomplete) { $state = 'Limited data' }
+                }
+                $hubSource = $Results['_source_Hub']
+                if ($state -ne 'Failed' -and $hubSource.CoverageIncomplete -and $selectedMod.Fn -in @($hubSource.Scans)) {
+                    if ($notes -notcontains [string]$hubSource.Note) { $notes += [string]$hubSource.Note }
+                    $state = 'Limited data'
+                }
+                if ($selectedMod.LiveApi) { $notes += 'Live API scan: read from Cost Management or billing APIs, not from the selected export.' }
+                if ($state -ne 'Failed' -and ($scanData.CoverageIncomplete -contains $true -or $scanData.ComplianceCoverageIncomplete -contains $true -or $scanData.DefinitionCoverageIncomplete -contains $true -or $scanData.AccessDenied -contains $true -or
+                        @(@($scanData.CostIssue; $scanData.RateIssue; $scanData.AHBIssue; $scanData.Error) | Where-Object { $_ }).Count -gt 0 -or
+                        @($scanData.MetricFailures | Where-Object { $_ -gt 0 }).Count -gt 0 -or
+                        @($scanData.Status | Where-Object { $_ -in @('Unavailable', 'Unknown') }).Count -gt 0)) {
+                    $state = 'Limited data'
+                }
+                if ($state -ne 'Failed' -and $selectedMod.Fn -eq 'Get-CostData' -and $scanData -is [System.Collections.IDictionary]) {
+                    # One note per gap. Subscriptions are named only while there are few of them,
+                    # so a run where every subscription lacks a forecast stays readable.
+                    $costGaps = [ordered]@{
+                        'Actual cost or billing currency unavailable.' = [System.Collections.Generic.List[string]]::new()
+                        'Observed period not recorded.'                = [System.Collections.Generic.List[string]]::new()
+                        'Full-month forecast unavailable.'             = [System.Collections.Generic.List[string]]::new()
+                        'Full-month forecast not in hub data; hubs hold actual cost only.' = [System.Collections.Generic.List[string]]::new()
+                    }
+                    foreach ($entry in $scanData.GetEnumerator()) {
+                        $entryName = if ($entry.Value.Name) { [string]$entry.Value.Name } elseif ($subNameLookup.ContainsKey($entry.Key)) { $subNameLookup[$entry.Key] } else { [string]$entry.Key }
+                        # A subscription whose request failed carries a note that already explains its gaps.
+                        $explained = -not [string]::IsNullOrWhiteSpace([string]$entry.Value.CostIssue)
+                        if (-not $explained -and ($entry.Value.Currency -eq 'Mixed' -or (Format-BudgetAmount -Value $entry.Value.Actual -Currency $entry.Value.Currency) -eq 'Unavailable')) {
+                            $costGaps['Actual cost or billing currency unavailable.'].Add($entryName)
+                        }
+                        if (-not $entry.Value.ActualPeriod -or $entry.Value.ActualPeriod -eq 'Unknown') {
+                            $costGaps['Observed period not recorded.'].Add($entryName)
+                        }
+                        # A month that has ended needs no forecast.
+                        if ($entry.Value.ForecastSource -eq 'Month complete') { continue }
+                        if (-not $explained -and $entry.Value.ForecastSource -eq 'Not in hub data') {
+                            $costGaps['Full-month forecast not in hub data; hubs hold actual cost only.'].Add($entryName)
+                        }
+                        elseif (-not $explained -and (-not $entry.Value.ForecastSource -or $entry.Value.ForecastSource -in @('Actual', 'Unavailable') -or
+                                (Format-BudgetAmount -Value $entry.Value.Forecast -Currency $entry.Value.Currency) -eq 'Unavailable')) {
+                            $costGaps['Full-month forecast unavailable.'].Add($entryName)
+                        }
+                    }
+                    foreach ($gap in $costGaps.GetEnumerator()) {
+                        if ($gap.Value.Count -eq 0) { continue }
+                        $state = 'Limited data'
+                        if ($gap.Value.Count -le 3) { foreach ($gapName in $gap.Value) { $notes += "${gapName}: $($gap.Key)" } }
+                        else { $notes += "$($gap.Value.Count) subscriptions: $($gap.Key)" }
+                    }
+                    foreach ($costIssue in (Get-CostDataIssue -Data $scanData)) {
+                        $state = 'Limited data'
+                        $notes += $costIssue
+                    }
+                }
+                if ($state -eq 'No data' -and @($notes).Count -eq 0) { $notes = @('This scan returned no data; that is not a measured zero.') }
+                if ($state -eq 'Limited data' -and @($notes).Count -eq 0) { $notes = @('Some data or coverage could not be verified. Review the scan details.') }
+                [pscustomobject]@{
+                    Name     = $selectedMod.Name
+                    Function = $selectedMod.Fn
+                    Target   = 'tab-' + ($selectedMod.Category -replace '[^A-Za-z0-9]', '')
+                    Anchor   = 'scan-' + ($selectedMod.Fn -replace '[^a-zA-Z0-9\-]', '')
+                    Status   = $state
+                    Note     = ($notes -join ' ')
+                    Duration = if ($Results.ContainsKey("_duration_$($selectedMod.Fn)")) { Format-ScanDuration -Seconds $Results["_duration_$($selectedMod.Fn)"] } else { $null }
+                }
+            })
         $reportWritten = $false
         $csvCount = 0
         try {
@@ -4056,85 +4135,6 @@ td > .trend:first-child { margin-left: 0; }
 <div class="wrap">
 "@)
 
-            $selectedMods = @($Modules | Where-Object { $_.Selected })
-            $scanEvidence = @(foreach ($selectedMod in $selectedMods) {
-                    $scanData = $Results[$selectedMod.Fn]
-                    $notes = @(@($scanData.Note; $scanData.Reason; $scanData.CostIssue; $scanData.RateIssue; $scanData.AHBIssue; $scanData.Error) |
-                        Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
-                    $state = 'Data returned'
-                    if ($Results.ContainsKey("_error_$($selectedMod.Fn)")) {
-                        $state = 'Failed'
-                        $notes = @([string]$Results["_error_$($selectedMod.Fn)"])
-                    }
-                    elseif (-not $scanData -or @($scanData).Count -eq 0 -or $scanData.HasData -contains $false) { $state = 'No data' }
-                    if ($state -ne 'Failed' -and $Results['_source_Export'] -and $selectedMod.Fn -in @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag', 'Get-CostTrend')) {
-                        $notes += [string]$Results['_source_Export'].Note
-                        if ($Results['_source_Export'].CoverageIncomplete) { $state = 'Limited data' }
-                    }
-                    $hubSource = $Results['_source_Hub']
-                    if ($state -ne 'Failed' -and $hubSource.CoverageIncomplete -and $selectedMod.Fn -in @($hubSource.Scans)) {
-                        if ($notes -notcontains [string]$hubSource.Note) { $notes += [string]$hubSource.Note }
-                        $state = 'Limited data'
-                    }
-                    if ($selectedMod.LiveApi) { $notes += 'Live API scan: read from Cost Management or billing APIs, not from the selected export.' }
-                    if ($state -ne 'Failed' -and ($scanData.CoverageIncomplete -contains $true -or $scanData.ComplianceCoverageIncomplete -contains $true -or $scanData.DefinitionCoverageIncomplete -contains $true -or $scanData.AccessDenied -contains $true -or
-                            @(@($scanData.CostIssue; $scanData.RateIssue; $scanData.AHBIssue; $scanData.Error) | Where-Object { $_ }).Count -gt 0 -or
-                            @($scanData.MetricFailures | Where-Object { $_ -gt 0 }).Count -gt 0 -or
-                            @($scanData.Status | Where-Object { $_ -in @('Unavailable', 'Unknown') }).Count -gt 0)) {
-                        $state = 'Limited data'
-                    }
-                    if ($state -ne 'Failed' -and $selectedMod.Fn -eq 'Get-CostData' -and $scanData -is [System.Collections.IDictionary]) {
-                        # One note per gap. Subscriptions are named only while there are few of them,
-                        # so a run where every subscription lacks a forecast stays readable.
-                        $costGaps = [ordered]@{
-                            'Actual cost or billing currency unavailable.' = [System.Collections.Generic.List[string]]::new()
-                            'Observed period not recorded.'                = [System.Collections.Generic.List[string]]::new()
-                            'Full-month forecast unavailable.'             = [System.Collections.Generic.List[string]]::new()
-                            'Full-month forecast not in hub data; hubs hold actual cost only.' = [System.Collections.Generic.List[string]]::new()
-                        }
-                        foreach ($entry in $scanData.GetEnumerator()) {
-                            $entryName = if ($entry.Value.Name) { [string]$entry.Value.Name } elseif ($subNameLookup.ContainsKey($entry.Key)) { $subNameLookup[$entry.Key] } else { [string]$entry.Key }
-                            # A subscription whose request failed carries a note that already explains its gaps.
-                            $explained = -not [string]::IsNullOrWhiteSpace([string]$entry.Value.CostIssue)
-                            if (-not $explained -and ($entry.Value.Currency -eq 'Mixed' -or (Format-BudgetAmount -Value $entry.Value.Actual -Currency $entry.Value.Currency) -eq 'Unavailable')) {
-                                $costGaps['Actual cost or billing currency unavailable.'].Add($entryName)
-                            }
-                            if (-not $entry.Value.ActualPeriod -or $entry.Value.ActualPeriod -eq 'Unknown') {
-                                $costGaps['Observed period not recorded.'].Add($entryName)
-                            }
-                            # A month that has ended needs no forecast.
-                            if ($entry.Value.ForecastSource -eq 'Month complete') { continue }
-                            if (-not $explained -and $entry.Value.ForecastSource -eq 'Not in hub data') {
-                                $costGaps['Full-month forecast not in hub data; hubs hold actual cost only.'].Add($entryName)
-                            }
-                            elseif (-not $explained -and (-not $entry.Value.ForecastSource -or $entry.Value.ForecastSource -in @('Actual', 'Unavailable') -or
-                                    (Format-BudgetAmount -Value $entry.Value.Forecast -Currency $entry.Value.Currency) -eq 'Unavailable')) {
-                                $costGaps['Full-month forecast unavailable.'].Add($entryName)
-                            }
-                        }
-                        foreach ($gap in $costGaps.GetEnumerator()) {
-                            if ($gap.Value.Count -eq 0) { continue }
-                            $state = 'Limited data'
-                            if ($gap.Value.Count -le 3) { foreach ($gapName in $gap.Value) { $notes += "${gapName}: $($gap.Key)" } }
-                            else { $notes += "$($gap.Value.Count) subscriptions: $($gap.Key)" }
-                        }
-                        foreach ($costIssue in (Get-CostDataIssue -Data $scanData)) {
-                            $state = 'Limited data'
-                            $notes += $costIssue
-                        }
-                    }
-                    if ($state -eq 'No data' -and @($notes).Count -eq 0) { $notes = @('This scan returned no data; that is not a measured zero.') }
-                    if ($state -eq 'Limited data' -and @($notes).Count -eq 0) { $notes = @('Some data or coverage could not be verified. Review the scan details.') }
-                    [pscustomobject]@{
-                        Name     = $selectedMod.Name
-                        Function = $selectedMod.Fn
-                        Target   = 'tab-' + ($selectedMod.Category -replace '[^A-Za-z0-9]', '')
-                        Anchor   = 'scan-' + ($selectedMod.Fn -replace '[^a-zA-Z0-9\-]', '')
-                        Status   = $state
-                        Note     = ($notes -join ' ')
-                        Duration = if ($Results.ContainsKey("_duration_$($selectedMod.Fn)")) { Format-ScanDuration -Seconds $Results["_duration_$($selectedMod.Fn)"] } else { $null }
-                    }
-                })
             $errorCount = @($scanEvidence | Where-Object Status -EQ 'Failed').Count
             $dataGapCount = @($scanEvidence | Where-Object { $_.Status -in @('Limited data', 'No data') }).Count
             [void]$htmlSb.Append('<div class="summary-grid">')

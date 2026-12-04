@@ -44,11 +44,13 @@ function Get-FinOpsWhereToStart {
     }
     $isCurrency = { param($Value) ([string]$Value) -cmatch '^[A-Z]{3}$' -and [string]$Value -notin @('XXX', 'XTS') }
     $new = {
-        param([string]$Fn, [int]$Order, [string]$Title, [string]$Detail, [string]$NextStep, $Monthly, [string]$Currency, [string]$Kind = 'Frees')
+        param([string]$Fn, [int]$Order, [string]$Title, [string]$Detail, [string]$NextStep, $Monthly, [string]$Currency, [string]$Kind = 'Frees', [bool]$Partial = $false)
         $module = $selected[$Fn]
+        # A scan that couldn't read everything gives a lower bound.
+        $about = if ($Partial) { 'at least about' } else { 'about' }
         $amountText = if ($null -eq $Monthly) { $null }
-        elseif ($Kind -eq 'Needs') { [string]::Format([cultureinfo]::InvariantCulture, 'needs about {0} {1:N0} a month more', $Currency, [double]$Monthly) }
-        else { [string]::Format([cultureinfo]::InvariantCulture, 'could free about {0} {1:N0} a month', $Currency, [double]$Monthly) }
+        elseif ($Kind -eq 'Needs') { [string]::Format([cultureinfo]::InvariantCulture, 'needs {0} {1} {2:N0} a month more', $about, $Currency, [double]$Monthly) }
+        else { [string]::Format([cultureinfo]::InvariantCulture, 'could free {0} {1} {2:N0} a month', $about, $Currency, [double]$Monthly) }
         [pscustomobject]@{
                 Title         = $Title
                 Detail        = $Detail
@@ -56,6 +58,7 @@ function Get-FinOpsWhereToStart {
                 MonthlyAmount = if ($null -ne $Monthly) { [math]::Round([double]$Monthly, 2) } else { $null }
                 Currency      = if ($null -ne $Monthly) { $Currency } else { $null }
                 Kind          = if ($null -ne $Monthly) { $Kind } else { $null }
+                Partial       = ($null -ne $Monthly -and $Partial)
                 AmountText    = $amountText
                 Function      = $Fn
                 ScanName      = [string]$module.Name
@@ -65,7 +68,7 @@ function Get-FinOpsWhereToStart {
             }
     }
     $unpriced = [System.Collections.Generic.List[pscustomobject]]::new()
-    $add = { param([string]$Fn, [int]$Order, [string]$Title, [string]$Detail, [string]$NextStep, $Monthly, [string]$Currency, [string]$Kind = 'Frees') $items.Add((& $new $Fn $Order $Title $Detail $NextStep $Monthly $Currency $Kind)) }
+    $add = { param([string]$Fn, [int]$Order, [string]$Title, [string]$Detail, [string]$NextStep, $Monthly, [string]$Currency, [string]$Kind = 'Frees', [bool]$Partial = $false) $items.Add((& $new $Fn $Order $Title $Detail $NextStep $Monthly $Currency $Kind $Partial)) }
     $addUnpriced = { param([string]$Fn, [int]$Order, [string]$Title, [string]$Detail, [string]$NextStep) $unpriced.Add((& $new $Fn $Order $Title $Detail $NextStep $null $null)) }
     $plural = { param([int]$Count, [string]$One, [string]$Many) if ($Count -eq 1) { "1 $One" } else { "$Count $Many" } }
 
@@ -86,7 +89,7 @@ function Get-FinOpsWhereToStart {
                 }
                 $annual += [math]::Max($planBest, $reservationTotal)
             }
-            & $add 'Get-ReservationAdvice' 1 'Buy reservations or savings plans' "Advisor's best option in each of $(& $plural $subscriptions.Count 'subscription' 'subscriptions'). Terms and plan types are alternatives, so only the best one counts." 'Open Reservation Advice, compare the options for each subscription, and check current coverage before you buy.' ($annual / 12) $currencies[0]
+            & $add 'Get-ReservationAdvice' 1 'Buy reservations or savings plans' "Advisor's best option in each of $(& $plural $subscriptions.Count 'subscription' 'subscriptions'). Terms and plan types are alternatives, so only the best one counts." 'Open Reservation Advice, compare the options for each subscription, and check current coverage before you buy.' ($annual / 12) $currencies[0] 'Frees' ($Results['Get-ReservationAdvice'].CoverageIncomplete -eq $true)
             $commitmentAdded = $true
         }
     }
@@ -106,7 +109,7 @@ function Get-FinOpsWhereToStart {
             else { 'Widen the scope of the plans that aren''t shared so usage elsewhere can use them. For the shared plans, check whether the usage they were sized for moved or shrank.' }
             $detail = if ($activePlans.Count -eq 1) { "The active savings plan used $($low[0].Utilization30Day)% of its hourly commitment over the last 30 days. This much went unused." }
             else { "$($low.Count) of $($activePlans.Count) active savings plans used less than 95% of their hourly commitment over the last 30 days. This much of their commitment went unused." }
-            $unusedItem = @{ Detail = $detail; NextStep = $nextStep; Amount = $lowUnused; Currency = $savingsPlan.CommitmentCurrency }
+            $unusedItem = @{ Detail = $detail; NextStep = $nextStep; Amount = $lowUnused; Currency = $savingsPlan.CommitmentCurrency; Partial = ($savingsPlan.UtilizationComplete -eq $false) }
         }
         elseif (@($savingsPlan.Plans).Count -eq 0 -and $costData -and $costData.UnusedCost -gt 0 -and (& $isCurrency $costData.Currency)) {
             $during = if ([string]$costData.Period -match '^\d{4}-\d{2}-\d{2} to ') { "from $($costData.Period)" } else { "in $($costData.Period)" }
@@ -121,12 +124,13 @@ function Get-FinOpsWhereToStart {
     if (-not $commitmentAdded -and $savingsPlan -and $savingsPlan.BestRecommendation) {
         $best = $savingsPlan.BestRecommendation
         $term = ([string]$best.Term) -replace '^P(\d)Y$', '$1-year'
+        $recommendationsPartial = ($savingsPlan.RecommendationsChecked -eq $false)
         if ([string]$best.Scope -like 'Shared:*' -and $best.AnnualSavings -gt 0 -and (& $isCurrency $best.Currency)) {
             $hourly = [string]::Format([cultureinfo]::InvariantCulture, '{0:#,0.00#}', [double]$best.HourlyCommitment)
-            & $add 'Get-SavingsPlanReview' 1 'Buy a savings plan' "A $term shared savings plan at $($best.Currency) $hourly an hour, covering $($best.CoveragePercent)% of eligible compute." "$(if ($fixFirst) { "$($fixFirst)compare" } else { 'Compare' }) it with reservations for steady VMs before you buy it in the Azure portal under Savings plans." ($best.AnnualSavings / 12) $best.Currency
+            & $add 'Get-SavingsPlanReview' 1 'Buy a savings plan' "A $term shared savings plan at $($best.Currency) $hourly an hour, covering $($best.CoveragePercent)% of eligible compute." "$(if ($fixFirst) { "$($fixFirst)compare" } else { 'Compare' }) it with reservations for steady VMs before you buy it in the Azure portal under Savings plans." ($best.AnnualSavings / 12) $best.Currency 'Frees' $recommendationsPartial
         }
         elseif ($savingsPlan.PerSubscriptionAnnualSavings -gt 0 -and (& $isCurrency $best.Currency)) {
-            & $add 'Get-SavingsPlanReview' 1 'Buy savings plans' 'Per-subscription savings plans, using the best option in each subscription. A shared plan usually saves more.' "$(if ($fixFirst) { "$($fixFirst)ask" } else { 'Ask' }) a billing reader for the shared-scope recommendation before you buy." ($savingsPlan.PerSubscriptionAnnualSavings / 12) $best.Currency
+            & $add 'Get-SavingsPlanReview' 1 'Buy savings plans' 'Per-subscription savings plans, using the best option in each subscription. A shared plan usually saves more.' "$(if ($fixFirst) { "$($fixFirst)ask" } else { 'Ask' }) a billing reader for the shared-scope recommendation before you buy." ($savingsPlan.PerSubscriptionAnnualSavings / 12) $best.Currency 'Frees' $recommendationsPartial
         }
     }
 
@@ -139,7 +143,7 @@ function Get-FinOpsWhereToStart {
             $topCategory = @($recs | Group-Object Category | Sort-Object Count -Descending | Select-Object -First 1)
             $detail = "$(& $plural $recs.Count 'Advisor recommendation' 'Advisor recommendations'), $high high impact."
             if ($topCategory.Count -gt 0) { $detail += " Most common: $($topCategory[0].Name) ($($topCategory[0].Count))." }
-            & $add 'Get-OptimizationAdvice' 2 'Act on Advisor cost recommendations' $detail 'Start with the high-impact rightsizing and shutdown items in Optimization Advice.' ($advice.EstimatedAnnualSavings / 12) $currency
+            & $add 'Get-OptimizationAdvice' 2 'Act on Advisor cost recommendations' $detail 'Start with the high-impact rightsizing and shutdown items in Optimization Advice.' ($advice.EstimatedAnnualSavings / 12) $currency 'Frees' ($advice.CoverageIncomplete -eq $true)
         }
     }
 
@@ -150,14 +154,14 @@ function Get-FinOpsWhereToStart {
         if ($count -gt 0) {
             $title = "Delete $(& $plural $count 'orphaned resource' 'orphaned resources')"
             if ($orphans.MonthlyCost -gt 0 -and (& $isCurrency $orphans.Currency)) {
-                & $add 'Get-OrphanedResources' 3 $title "Observed cost in $($orphans.CostPeriod), across $($orphans.CostedCount) of $count resources with cost data." 'Confirm each owner, then delete unattached disks, IPs, and empty resources.' $orphans.MonthlyCost $orphans.Currency
+                & $add 'Get-OrphanedResources' 3 $title "Observed cost in $($orphans.CostPeriod), across $($orphans.CostedCount) of $count resources with cost data." 'Confirm each owner, then delete unattached disks, IPs, and empty resources.' $orphans.MonthlyCost $orphans.Currency 'Frees' ([int]$orphans.CostedCount -lt $count -or -not [string]::IsNullOrWhiteSpace([string]$orphans.CostIssue))
             }
             else { $orphanUnpriced = $title }
         }
     }
 
     if ($unusedItem) {
-        & $add 'Get-SavingsPlanReview' 4 'Fix underused savings plans' $unusedItem.Detail $unusedItem.NextStep $unusedItem.Amount $unusedItem.Currency
+        & $add 'Get-SavingsPlanReview' 4 'Fix underused savings plans' $unusedItem.Detail $unusedItem.NextStep $unusedItem.Amount $unusedItem.Currency 'Frees' ($unusedItem.Partial -eq $true)
     }
 
     if (& $usable 'Get-AHBOpportunities') {
@@ -185,6 +189,8 @@ function Get-FinOpsWhereToStart {
                 if ($next.Count -gt 0) { "The next retirement is on $(([datetime]::ParseExact([string]$next[0].RetirementDate, 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)).ToString('MMMM d, yyyy', [cultureinfo]::InvariantCulture))." }
                 if ($increase -gt 0 -and $decrease -gt 0) { [string]::Format([cultureinfo]::InvariantCulture, 'At USD list prices, some moves need about USD {0:N0} a month more and others free about USD {1:N0}.', $increase, $decrease) }
                 elseif ($increase -gt 0 -or $decrease -gt 0) { 'Amounts are USD list prices.' }
+                # Unpriced resources can move the net either way, so the reason is shown, not a lower bound.
+                if (-not [string]::IsNullOrWhiteSpace([string]$legacy.CostIssue)) { [string]$legacy.CostIssue }
             ) -join ' '
             $title = "Move $(& $plural $moving.Count 'resource' 'resources') off retired or retiring SKUs"
             $nextStep = 'Start with the retired ones in Legacy Resources. Each row links to Microsoft''s guidance and shows the list-price change.'
