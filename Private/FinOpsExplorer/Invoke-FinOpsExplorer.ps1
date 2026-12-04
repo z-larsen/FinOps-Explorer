@@ -73,6 +73,8 @@ function Invoke-FinOpsExplorer {
             [ConsoleColor]$BackgroundColor,
             [switch]$NoNewline
         )
+        # Show-ResultsSummary -Compact sets this while it builds per-scan detail that only the report shows.
+        if (Get-Variable -Name finOpsQuietConsole -ValueOnly -ErrorAction Ignore) { return }
         $parameters = @{} + $PSBoundParameters
         $parameters.Object = [regex]::Replace([string]$Object, '[\p{Cc}\p{Cf}]', {
                 param($character)
@@ -148,6 +150,7 @@ function Invoke-FinOpsExplorer {
         @{ Name = 'Reservation Advice'; Fn = 'Get-ReservationAdvice'; Selected = $true; Category = 'Commitments' }
         @{ Name = 'Commitment Utilization'; Fn = 'Get-CommitmentUtilization'; Selected = $true; Category = 'Commitments' }
         @{ Name = 'Savings Realized'; Fn = 'Get-SavingsRealized'; Selected = $true; Category = 'Commitments' }
+        @{ Name = 'Savings Plans'; Fn = 'Get-SavingsPlanReview'; Selected = $true; Category = 'Commitments' }
         # -- Monitoring --
         @{ Name = 'Budget Status'; Fn = 'Get-BudgetStatus'; Selected = $true; Category = 'Monitoring' }
         @{ Name = 'Budget History'; Fn = 'Get-BudgetHistory'; Selected = $true; Category = 'Monitoring' }
@@ -189,7 +192,7 @@ function Invoke-FinOpsExplorer {
         'Get-OrphanedResources'     = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph'; Reason = 'Requires read access to query resource metadata via Azure Resource Graph.' }
         'Get-IdleVMs'               = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph + Monitor Metrics'; Reason = 'Requires Reader to query VM metadata and Monitor metrics for CPU/network utilization.' }
         'Get-StorageTierAdvice'     = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph'; Reason = 'Requires read access to query storage account configurations.' }
-        'Get-LegacyResources'       = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph'; Reason = 'Requires Reader to query VM/disk/network SKUs for legacy and retiring resources.' }
+        'Get-LegacyResources'       = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph; Azure Retail Prices API (no sign-in)'; Reason = 'Requires Reader to query VM/disk/network SKUs for legacy and retiring resources.' }
         'Get-AHBOpportunities'      = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph'; Reason = 'Requires read access to query VM license types.' }
         'Get-TagInventory'          = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph'; Reason = 'Requires read access to inventory resource tags via Resource Graph.' }
         'Get-TagRecommendations'    = @{ Role = 'Reader'; Scope = 'Subscription'; API = 'Azure Resource Graph'; Reason = 'Requires read access to analyze existing tags and suggest improvements.' }
@@ -203,7 +206,8 @@ function Invoke-FinOpsExplorer {
         'Get-AIWorkloadMetrics'     = @{ Role = 'Cost Management Reader + Reader'; Scope = 'Management Group'; API = 'Azure Resource Graph + Monitor Metrics + Cost Management Query API'; Reason = 'Requires Reader to detect AI resources and read Azure OpenAI token metrics, plus Cost Management Reader to map token usage to spend. Skips the deep scan when no AI workloads are present.' }
         'Get-ReservationAdvice'     = @{ Role = 'Cost Management Reader'; Scope = 'Subscription'; API = 'Consumption Reservation Recommendations API'; Reason = 'Requires Microsoft.Consumption/reservationRecommendations/read to retrieve reservation purchase advice.' }
         'Get-CommitmentUtilization' = @{ Role = 'MCA Billing account reader or Billing profile reader, or EA Enterprise Administrator (read only)'; Scope = 'Billing account or billing profile'; API = 'Consumption Reservation Summaries + Cost Management Benefit Utilization APIs'; Reason = 'Reservation and savings plan utilization is published at billing scope only; a subscription-scoped read returns 404. Without billing access, the scan reports that no billing scope was resolved rather than reporting zero commitments.' }
-        'Get-SavingsRealized'       = @{ Role = 'Cost Management Reader + Reader'; Scope = 'Subscription or Management Group'; API = 'Cost Management Query API + Azure Resource Graph'; Reason = 'Requires Microsoft.CostManagement/query/action for commitment spend and Reader access for Azure Hybrid Benefit inventory. Savings amounts use assumed discounts, not measured benefit utilization.' }
+        'Get-SavingsRealized'       = @{ Role = 'Cost Management Reader + Reader'; Scope = 'Subscription or Management Group'; API = 'Cost Management Query API + Azure Resource Graph'; Reason = 'Requires Microsoft.CostManagement/query/action for commitment spend and Reader access for Azure Hybrid Benefit inventory. Savings amounts use assumed discounts; unused commitment is read from amortized cost.' }
+        'Get-SavingsPlanReview'     = @{ Role = 'Savings plan reader + Cost Management Reader'; Scope = 'Tenant (/providers/Microsoft.BillingBenefits) and subscription'; API = 'Billing Benefits savings plan API + Cost Management benefit utilization, benefit recommendations, and Query APIs'; Reason = 'Savings plan reader at tenant scope lists plans, terms, expiry, and utilization. Cost Management Reader reads recommendations and commitment cost per subscription. Shared-scope recommendations also need a billing reader role.' }
         'Get-BudgetStatus'          = @{ Role = 'Cost Management Reader'; Scope = 'Subscription'; API = 'Consumption Budgets API'; Reason = 'Requires Microsoft.Consumption/budgets/read. Returns empty if no budgets are configured for scanned subscriptions.' }
         'Get-BudgetHistory'         = @{ Role = 'Cost Management Reader'; Scope = 'Subscription'; API = 'Cost Management Query API'; Reason = 'Requires Microsoft.CostManagement/query/action to retrieve monthly actuals per budget. Runs only when Budget Status returns budgets.' }
         'Get-AnomalyAlerts'         = @{ Role = 'Cost Management Reader'; Scope = 'Subscription'; API = 'Cost Management Alerts API'; Reason = 'Requires Microsoft.CostManagement/alerts/read. Returns empty if no cost anomalies were detected.' }
@@ -1713,7 +1717,7 @@ function Invoke-FinOpsExplorer {
                 $fn = $mod.Fn
                 $output = $null
                 if ($hubScanErrors.ContainsKey($fn)) { throw $hubScanErrors[$fn] }
-                if ($DataSource.Source -eq 'Export' -and -not $mod.LiveApi -and $fn -in @('Get-AIWorkloadMetrics', 'Get-UnitEconomics', 'Get-SavingsRealized', 'Get-BudgetHistory', 'Get-BudgetStatus', 'Get-CommitmentUtilization', 'Get-ReservationAdvice', 'Get-AnomalyAlerts', 'Get-BillingStructure', 'Get-ContractInfo', 'Get-MaccCommitment', 'Get-VmCostBreakdown', 'Get-SharedCostAllocation', 'Get-UsageProportionalAllocation')) {
+                if ($DataSource.Source -eq 'Export' -and -not $mod.LiveApi -and $fn -in @('Get-AIWorkloadMetrics', 'Get-UnitEconomics', 'Get-SavingsRealized', 'Get-SavingsPlanReview', 'Get-BudgetHistory', 'Get-BudgetStatus', 'Get-CommitmentUtilization', 'Get-ReservationAdvice', 'Get-AnomalyAlerts', 'Get-BillingStructure', 'Get-ContractInfo', 'Get-MaccCommitment', 'Get-VmCostBreakdown', 'Get-SharedCostAllocation', 'Get-UsageProportionalAllocation')) {
                     throw "$($mod.Name) is not supported by the selected CSV export source. Select API or a supported Hub source explicitly for a separate scan; no live cost fallback was attempted."
                 }
 
@@ -1873,11 +1877,19 @@ function Invoke-FinOpsExplorer {
                         }
                         if ($fn -eq 'Get-OrphanedResources' -and $DataSource.Source -in @('GraphOnly', 'Export')) { $params.SkipCost = $true }
                         # The hub already holds orphan costs, so skip one Cost Management query per subscription.
-                        if ($fn -eq 'Get-OrphanedResources' -and $DataSource.Source -eq 'Hub') {
+                        if ($fn -in @('Get-OrphanedResources', 'Get-SavingsPlanReview') -and $DataSource.Source -eq 'Hub') {
                             if ($kustoProvider) { $params.HubProvider = $kustoProvider }
                             elseif ($hubRaw -and @($hubRaw).Count -gt 0) { $params.HubData = @($hubRaw) }
                         }
                         if ($fn -eq 'Get-ResourceCosts' -and $results['Get-CostData'] -is [hashtable]) { $params.CostData = $results['Get-CostData'] }
+                        if ($fn -eq 'Get-ReservationAdvice') {
+                            $costSource = if ($results['Get-CostData'] -is [hashtable]) { $results['Get-CostData'] } elseif ($hubCostData -is [hashtable]) { $hubCostData } else { $null }
+                            if ($costSource) {
+                                $currencyMap = @{}
+                                foreach ($entry in $costSource.GetEnumerator()) { if ([string]$entry.Value.Currency -match '^[A-Z]{3}$') { $currencyMap[[string]$entry.Key] = [string]$entry.Value.Currency } }
+                                $params.CurrencyBySubscription = $currencyMap
+                            }
+                        }
                         $output = & $fn @params
                     }
                 }
@@ -2024,6 +2036,7 @@ function Invoke-FinOpsExplorer {
             'Get-PolicyRecommendations'       = @('Analysis')
             'Get-ReservationAdvice'           = @('AdvisorRecommendations', 'ReservationRecommendations')
             'Get-SavingsRealized'             = @('Details')
+            'Get-SavingsPlanReview'           = @('Plans', 'Recommendations', 'DailyUtilization', 'Findings')
             'Get-SharedCostAllocation'        = @('Allocations', 'RuleTargets')
             'Get-StorageTierAdvice'           = @('Recommendations')
             'Get-TagInventory'                = @('TagNames', 'CaseVariants', 'UntaggedResources')
@@ -2293,13 +2306,18 @@ function Invoke-FinOpsExplorer {
     }
 
     function Show-ResultsSummary {
+        [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'finOpsQuietConsole', Justification = 'Read by Write-FinOpsConsole through dynamic scope.')]
         param(
             [hashtable]$Results,
             [array]$Modules,
             [string]$ExportPath,
             [array]$Subscriptions,
 
-            [string]$DataSourceLabel
+            [string]$DataSourceLabel,
+
+            # Keeps the terminal to the scan list, where to start, access gaps, and report links.
+            # Every result is still in the report, the CSV files, and $FinOpsResults.
+            [switch]$Compact
         )
 
         function Format-ReportMetric {
@@ -2355,7 +2373,8 @@ function Invoke-FinOpsExplorer {
         Write-SectionHeader 'SCAN COMPLETE'
         Write-FinOpsConsole ""
 
-        foreach ($mod in ($Modules | Where-Object { $_.Selected })) {
+        # The compact view lists the scans once the report is written, with their final status.
+        foreach ($mod in ($Modules | Where-Object { $_.Selected -and -not $Compact })) {
             $data = $Results[$mod.Fn]
             $errorKey = "_error_$($mod.Fn)"
             $hasError = $Results.ContainsKey($errorKey)
@@ -2378,7 +2397,8 @@ function Invoke-FinOpsExplorer {
             Write-FinOpsConsole "  $icon $($mod.Name.PadRight(30)) $suffix" -ForegroundColor $color
         }
 
-        Write-FinOpsConsole ""
+        if (-not $Compact) { Write-FinOpsConsole "" }
+        if ($Compact) { Write-FinOpsConsole '  Writing the report...' -ForegroundColor DarkGray }
 
         # -- Display results per module ------------------------------------
         # Guidance is built per scan during this pass; the HTML report is written
@@ -2387,6 +2407,8 @@ function Invoke-FinOpsExplorer {
         # KPIs are collected across every scan so the report can retell them by
         # FinOps domain rather than scattered under the scan that produced them.
         $kpiCollected = [System.Collections.Generic.List[PSCustomObject]]::new()
+        # Read by Write-FinOpsConsole. Guidance and KPIs still run; only their console lines are dropped.
+        $finOpsQuietConsole = [bool]$Compact
         foreach ($mod in ($Modules | Where-Object { $_.Selected })) {
             $data = $Results[$mod.Fn]
             if (-not $data -or @($data).Count -eq 0) {
@@ -2535,7 +2557,8 @@ function Invoke-FinOpsExplorer {
                         }
                     )
                     $cols = @('Source', 'Resource', 'Type', 'SKU', 'Region', 'Qty', 'Term', 'Savings', 'Period')
-                    Write-ColorizedLine -Text "    Est. annual savings: $(Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency)" -DefaultColor 'White'
+                    $freeText = Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency
+                    Write-ColorizedLine -Text "    $(if ($freeText -ne 'Unavailable') { "Could free about $freeText a year, estimated" } else { 'The estimated annual amount is unavailable.' })" -DefaultColor 'White'
                     if ($data.CostIssue) { Write-FinOpsConsole "    $($data.CostIssue)" -ForegroundColor Yellow }
                     if ($data.Note) { Write-FinOpsConsole "    $($data.Note)" -ForegroundColor Yellow }
                     foreach ($recommendation in @($data.AdvisorRecommendations | Where-Object { $_.ResourceId })) {
@@ -2565,11 +2588,49 @@ function Invoke-FinOpsExplorer {
                     Write-ColorizedLine -Text "      Commitment estimate: $(Format-BudgetAmount -Value $data.CommitmentSavingsMonthToDate -Currency $data.Currency)" -DefaultColor 'White'
                     Write-ColorizedLine -Text "      AHB: $(Format-BudgetAmount -Value $data.AHBSavingsMonthly -Currency $data.AHBCurrency) ($($data.AHBPeriod))" -DefaultColor 'Cyan'
                     if ($data.AHBIssue) { Write-FinOpsConsole "      $($data.AHBIssue)" -ForegroundColor Yellow }
+                    if ($null -ne $data.UnusedReservationAmortized -or $null -ne $data.UnusedSavingsPlanAmortized) {
+                        Write-ColorizedLine -Text "      Unused commitment: RI $(Format-BudgetAmount -Value $data.UnusedReservationAmortized -Currency $data.Currency)   SP $(Format-BudgetAmount -Value $data.UnusedSavingsPlanAmortized -Currency $data.Currency)" -DefaultColor 'Yellow'
+                    }
+                    if ($null -ne $data.CommitmentCoveragePct) { Write-FinOpsConsole "      Compute covered by commitments: $($data.CommitmentCoveragePct)%" -ForegroundColor White }
                     if ($data.CoverageIncomplete -and $data.Note) { Write-FinOpsConsole "      $($data.Note)" -ForegroundColor Yellow }
                     if ($data.EstimateBasis) {
                         Write-FinOpsConsole "      $($data.EstimateBasis)" -ForegroundColor DarkGray
                     }
                     $rows = $null  # summary only
+                }
+                'Get-SavingsPlanReview' {
+                    $spTerm = { param($Value) switch -Regex ([string]$Value) { '^P1Y$' { '1 year'; break } '^P(\d+)Y$' { "$($Matches[1]) years"; break } default { [string]$Value } } }
+                    $spPeriod = { param($Info) if ($Info.Source) { "$($Info.Period), $($Info.Source)" } else { [string]$Info.Period } }
+                    if ($data.Savings -and $data.Savings.Measured) {
+                        Write-FinOpsConsole "    Net savings ($(& $spPeriod $data.Savings)): $(Format-BudgetAmount -Value $data.Savings.NetSavings -Currency $data.Savings.Currency)" -ForegroundColor Green
+                    }
+                    elseif ($data.Savings) {
+                        Write-FinOpsConsole "    Covered cost ($(& $spPeriod $data.Savings)): $(Format-BudgetAmount -Value $data.Savings.CoveredCost -Currency $data.Savings.Currency). Savings aren't measured without a FinOps hub." -ForegroundColor White
+                    }
+                    if ($data.PlanAccess -notin @('Denied', 'Failed')) { Write-FinOpsConsole "    Savings plans: $($data.PlanCount) visible, $($data.ActivePlanCount) active" -ForegroundColor White }
+                    if ($null -ne $data.HourlyCommitmentTotal) {
+                        Write-FinOpsConsole ("    Hourly commitment, active plans: {0} {1:#,0.00#} an hour" -f $data.CommitmentCurrency, [double]$data.HourlyCommitmentTotal) -ForegroundColor White
+                    }
+                    if ($null -ne $data.Utilization30Day) {
+                        Write-FinOpsConsole "    30-day utilization: $($data.Utilization30Day)%   Unused in 30 days: $(Format-BudgetAmount -Value $data.UnusedCost30Day -Currency $data.CommitmentCurrency)" -ForegroundColor White
+                    }
+                    if ($data.Coverage -and $null -ne $data.Coverage.Pct) {
+                        Write-FinOpsConsole "    Compute covered by reservations and savings plans: $($data.Coverage.Pct)% ($(& $spPeriod $data.Coverage))" -ForegroundColor White
+                    }
+                    foreach ($gap in @($data.AccessGaps)) { Write-FinOpsConsole "    $gap" -ForegroundColor Yellow }
+                    $rows = @($data.Plans) | Where-Object { $_ } | Sort-Object @{ Expression = { if ($_.Active) { 0 } else { 1 } } }, @{ Expression = { if ($null -ne $_.Utilization30Day) { [double]$_.Utilization30Day } else { 101 } } }, Name | ForEach-Object {
+                        [PSCustomObject]@{
+                            Plan      = $_.Name
+                            Term      = & $spTerm $_.Term
+                            AppliesTo = $_.AppliesTo
+                            Hourly    = if ($null -ne $_.HourlyCommitment) { '{0} {1:#,0.00#}' -f $_.Currency, [double]$_.HourlyCommitment } else { 'Unavailable' }
+                            Used30d   = if (-not $_.Active) { '-' } elseif ($null -ne $_.Utilization30Day) { "$($_.Utilization30Day)%" } else { 'Unavailable' }
+                            Unused30d = if (-not $_.Active) { '-' } else { Format-BudgetAmount -Value $_.UnusedCost30Day -Currency $_.Currency }
+                            Expires   = if ($_.Expiry) { $_.Expiry.ToString('yyyy-MM-dd') } else { 'Unavailable' }
+                            Renews    = if ($_.Renew) { 'Yes' } else { 'No' }
+                        }
+                    }
+                    $cols = @('Plan', 'Term', 'AppliesTo', 'Hourly', 'Used30d', 'Unused30d', 'Expires', 'Renews')
                 }
                 'Get-CostData' {
                     # CostData is a hashtable keyed by subscription ID
@@ -2586,7 +2647,7 @@ function Invoke-FinOpsExplorer {
                                 Subscription   = $subLabel
                                 Actual         = Format-BudgetAmount -Value $_.Value.Actual -Currency $_.Value.Currency
                                 ActualPeriod   = if ($_.Value.ActualPeriod) { $_.Value.ActualPeriod } else { 'Current month' }
-                                Forecast       = if ($_.Value.ForecastSource -eq 'Actual') { 'Unavailable' } else { Format-BudgetAmount -Value $_.Value.Forecast -Currency $_.Value.Currency }
+                                Forecast       = Format-CostForecast -Entry $_.Value
                                 ForecastSource = if ($_.Value.ForecastSource) { $_.Value.ForecastSource } else { 'Unavailable' }
                                 Currency       = $_.Value.Currency
                             }
@@ -2613,13 +2674,16 @@ function Invoke-FinOpsExplorer {
                     if ($data.CoverageIncomplete) { Write-FinOpsConsole "    $($data.Note)" -ForegroundColor Yellow }
                     if ($data.CostByTag -and $data.CostByTag.Count -gt 0) {
                         if ($data.Source) { Write-FinOpsConsole "    Source: $($data.Source)" -ForegroundColor DarkGray }
-                        $rows = foreach ($tag in $data.CostByTag.GetEnumerator()) {
-                            foreach ($v in $tag.Value) {
-                                $displayVal = if ($v.TagValue.Length -gt 40) { $v.TagValue.Substring(0, 37) + '...' } else { $v.TagValue }
-                                [PSCustomObject]@{ Tag = $tag.Key; Value = $displayVal; Cost = Format-BudgetAmount -Value $v.Cost -Currency $v.Currency }
+                        # A large tenant can return tens of thousands of tag values; the compact view never prints them.
+                        if (-not $Compact) {
+                            $rows = foreach ($tag in $data.CostByTag.GetEnumerator()) {
+                                foreach ($v in $tag.Value) {
+                                    $displayVal = if ($v.TagValue.Length -gt 40) { $v.TagValue.Substring(0, 37) + '...' } else { $v.TagValue }
+                                    [PSCustomObject]@{ Tag = $tag.Key; Value = $displayVal; Cost = Format-BudgetAmount -Value $v.Cost -Currency $v.Currency }
+                                }
                             }
+                            $cols = @('Tag', 'Value', 'Cost')
                         }
-                        $cols = @('Tag', 'Value', 'Cost')
                     }
                     elseif ($data.NoTagsFound) {
                         Write-FinOpsConsole "    No tags found in environment to query cost against." -ForegroundColor DarkGray
@@ -2645,7 +2709,7 @@ function Invoke-FinOpsExplorer {
                         $cols = $null
                     }
                     elseif ($nonEmptySubs -and $nonEmptySubs.Count -gt 0) {
-                        foreach ($subEntry in $nonEmptySubs) {
+                        foreach ($subEntry in @($nonEmptySubs | Where-Object { -not $Compact })) {
                             $subName = if ($subNameLookup.ContainsKey($subEntry.Key)) { $subNameLookup[$subEntry.Key] } else { $subEntry.Key }
                             Write-FinOpsConsole "    $subName" -ForegroundColor White
                             $subRows = $subEntry.Value | ForEach-Object {
@@ -2846,7 +2910,8 @@ function Invoke-FinOpsExplorer {
                     }
                 }
                 'Get-OptimizationAdvice' {
-                    Write-ColorizedLine -Text "    Est. annual savings: $(Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency)  |  $($data.TotalCount) recommendations" -DefaultColor 'White'
+                    $freeText = Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency
+                    Write-ColorizedLine -Text "    $(if ($freeText -ne 'Unavailable') { "Could free about $freeText a year, by Advisor's estimate" } else { 'Advisor''s annual estimate is unavailable' })  |  $($data.TotalCount) recommendations" -DefaultColor 'White'
                     if ($data.CostIssue) { Write-FinOpsConsole "    $($data.CostIssue)" -ForegroundColor Yellow }
                     $rows = $data.Recommendations | Sort-Object { if ($_.AnnualSavings) { [double]$_.AnnualSavings } else { 0 } } -Descending | Select-Object -First 15 | ForEach-Object {
                         [PSCustomObject]@{
@@ -2859,13 +2924,14 @@ function Invoke-FinOpsExplorer {
                     }
                     $cols = @('Category', 'Impact', 'Resource', 'Problem', 'Savings')
                     if ($data.TotalCount -gt 15) {
-                        Write-FinOpsConsole "    (showing top 15 of $($data.TotalCount) by savings)" -ForegroundColor DarkGray
+                        Write-FinOpsConsole "    (showing the 15 of $($data.TotalCount) that could free the most)" -ForegroundColor DarkGray
                     }
                 }
                 'Get-CarbonMetrics' {
                     $emissions = if ($null -ne $data.TotalEmissionsKg) { "$($data.TotalEmissionsKg) $($data.Unit)" } else { 'Unavailable' }
-                    $changeLabel = if ($null -ne $data.ChangeRatio) { "$($data.ChangeRatio)%" } else { 'Unavailable' }
-                    Write-ColorizedLine -Text "    Latest month ($($data.LatestMonth)): $emissions  |  Month-over-month change: $changeLabel" -DefaultColor 'White'
+                    $carbonChange = Get-FinOpsChange -Current $data.TotalEmissionsKg -Previous $data.PreviousMonthKg
+                    $changeLabel = if ($carbonChange) { Format-FinOpsTrendText -Change $carbonChange -Comparison 'from the month before' } else { 'Unavailable' }
+                    Write-ColorizedLine -Text "    Latest month ($($data.LatestMonth)): $emissions  |  Change: $changeLabel" -DefaultColor 'White'
                     if ($data.Note) { Write-FinOpsConsole "    $($data.Note)" -ForegroundColor Yellow }
                     $rows = $data.BySubscription | Select-Object -First 15 | ForEach-Object {
                         [PSCustomObject]@{
@@ -2876,16 +2942,25 @@ function Invoke-FinOpsExplorer {
                     $cols = @('Subscription', 'Emissions')
                 }
                 'Get-LegacyResources' {
-                    Write-ColorizedLine -Text "    $($data.TotalCount) legacy/retiring resources found" -DefaultColor 'White'
+                    Write-ColorizedLine -Text "    $($data.RetiredCount) retired, $($data.RetiringCount) retiring, $($data.NotRetiringCount) not retiring" -DefaultColor 'White'
+                    if ($data.MonthlyListPriceIncrease -gt 0 -or $data.MonthlyListPriceDecrease -gt 0) {
+                        Write-FinOpsConsole ([string]::Format([cultureinfo]::InvariantCulture, '    At USD list prices, the moves need about USD {0:N0} a month more and could free about USD {1:N0}.', [double]$data.MonthlyListPriceIncrease, [double]$data.MonthlyListPriceDecrease)) -ForegroundColor White
+                    }
+                    if ($data.CostIssue) { Write-FinOpsConsole "    $($data.CostIssue)" -ForegroundColor Yellow }
                     $rows = $data.LegacyResources | Select-Object -First 20 | ForEach-Object {
+                        $listChange = $_.MonthlyListPriceChange
                         [PSCustomObject]@{
-                            Category = $_.Category
                             Resource = $_.ResourceName
-                            Detail   = ($_.Detail -replace '(.{55}).+', '$1...')
-                            Impact   = $_.Impact
+                            Category = $_.Category
+                            Status   = if ($_.RetirementDate) { "$($_.Status) $($_.RetirementDate)" } else { $_.Status }
+                            Change   = if ($null -eq $listChange) { '-' } elseif (-not $_.ChargesNow) { 'Not billed now' }
+                            elseif ([math]::Abs([double]$listChange) -lt 0.005) { 'Same list price' }
+                            else {
+                                [string]::Format([cultureinfo]::InvariantCulture, '{0}USD {1:N2} a month{2}', $(if ($listChange -lt 0) { '-' } else { '+' }), [math]::Abs([double]$listChange), $(if ($_.Status -eq 'Not retiring') { ' if converted' } else { '' }))
+                            }
                         }
                     }
-                    $cols = @('Category', 'Resource', 'Detail', 'Impact')
+                    $cols = @('Resource', 'Category', 'Status', 'Change')
                 }
                 'Get-UnitEconomics' {
                     $computeShare = if ($null -ne $data.ComputeSharePct) { "$($data.ComputeSharePct)% of VM compute + storage spend" } else { 'Unavailable' }
@@ -2937,7 +3012,10 @@ function Invoke-FinOpsExplorer {
             }
 
             # Render the table
-            if ($rows -and @($rows).Count -gt 0) {
+            if ($Compact) {
+                # The report holds the tables; formatting them here is the slowest part of a large run.
+            }
+            elseif ($rows -and @($rows).Count -gt 0) {
                 $validCols = $cols | Where-Object { $_ }
                 if ($validCols) {
                     # Budget Status: color each row by risk level
@@ -3045,22 +3123,22 @@ function Invoke-FinOpsExplorer {
                     if ($orphanCount -gt 10) {
                         $categories = @($data.Orphans | ForEach-Object { $_.Category } | Sort-Object -Unique) -join ', '
                         $guidanceItems = @(
-                            @{ Severity = 'Red'; Message = "$orphanCount orphaned resources found ($categories). These generate cost with zero value." }
-                            @{ Severity = 'Red'; Message = "FinOps Principle: Eliminate waste before optimizing. Orphaned resources are the easiest wins." }
+                            @{ Severity = 'Red'; Message = "$orphanCount orphaned resources found ($categories). Those that bill, such as unattached disks and public IPs, cost money without serving a workload. Removing them frees that spend for other work." }
+                            @{ Severity = 'Yellow'; Message = 'Confirm each owner before you delete anything. Some resources are kept on purpose, such as a reserved IP address or a disk held for recovery.' }
                             @{ Severity = 'Yellow'; Message = "Set up Azure Policy to audit unattached disks, NICs, and public IPs to prevent future orphans." }
-                            @{ Severity = 'Yellow'; Message = "Build a monthly cleanup cadence — orphans accumulate fast as teams scale up and down."; Docs = 'https://learn.microsoft.com/azure/advisor/advisor-cost-recommendations' }
+                            @{ Severity = 'Yellow'; Message = 'A monthly cleanup review keeps orphaned resources from building up as teams scale up and down.'; Docs = 'https://learn.microsoft.com/azure/advisor/advisor-cost-recommendations' }
                         )
                     }
                     elseif ($orphanCount -gt 0) {
                         $categories = @($data.Orphans | ForEach-Object { $_.Category } | Sort-Object -Unique) -join ', '
                         $guidanceItems = @(
-                            @{ Severity = 'Yellow'; Message = "$orphanCount orphaned resources found ($categories). Review and delete to reclaim spend." }
+                            @{ Severity = 'Yellow'; Message = "$orphanCount orphaned resources found ($categories). Confirm each owner, then delete them to free that spend for other work." }
                             @{ Severity = 'Yellow'; Message = "Use Azure Policy to audit unattached disks and NICs going forward."; Docs = 'https://learn.microsoft.com/azure/advisor/advisor-cost-recommendations' }
                         )
                     }
                     else {
                         $guidanceItems = @(
-                            @{ Severity = 'Green'; Message = "No orphaned resources. Environment is clean — good operational hygiene." }
+                            @{ Severity = 'Green'; Message = 'No orphaned resources were found.' }
                         )
                     }
                 }
@@ -3072,15 +3150,15 @@ function Invoke-FinOpsExplorer {
                     }
                     elseif ($idleCount -gt 5) {
                         $guidanceItems = @(
-                            @{ Severity = 'Red'; Message = "$idleCount of $scanned VMs are idle or underutilized. This is likely significant wasted spend." }
-                            @{ Severity = 'Red'; Message = "FinOps Action: Check Azure Advisor for right-size recommendations before deleting — some may just need a smaller SKU." }
-                            @{ Severity = 'Yellow'; Message = "For dev/test workloads, implement auto-shutdown schedules (saves 50-70% on non-production VMs)." }
-                            @{ Severity = 'Yellow'; Message = "Consider Azure Spot VMs for fault-tolerant workloads — up to 90% discount vs. pay-as-you-go."; Docs = 'https://learn.microsoft.com/azure/virtual-machines/spot-vms' }
+                            @{ Severity = 'Red'; Message = "$idleCount of $scanned VMs are idle or underused. Their compute spend could move to workloads that need it." }
+                            @{ Severity = 'Yellow'; Message = 'Check Advisor''s resize recommendations before you delete anything. Some VMs might only need a smaller size.' }
+                            @{ Severity = 'Yellow'; Message = 'For development and test VMs, an auto-shutdown schedule deallocates them outside working hours, and deallocated VMs don''t bill for compute.'; Docs = 'https://learn.microsoft.com/azure/virtual-machines/auto-shutdown-vm' }
+                            @{ Severity = 'Yellow'; Message = 'For workloads that can handle interruptions, Azure Spot Virtual Machines run on spare capacity at a discount from pay-as-you-go rates.'; Docs = 'https://learn.microsoft.com/azure/virtual-machines/spot-vms' }
                         )
                     }
                     elseif ($idleCount -gt 0) {
                         $guidanceItems = @(
-                            @{ Severity = 'Yellow'; Message = "$idleCount idle VMs detected. Right-size or deallocate to reduce spend." }
+                            @{ Severity = 'Yellow'; Message = "$idleCount idle VMs found. Resize or deallocate them to free that spend for other work." }
                             @{ Severity = 'Yellow'; Message = "Check Advisor for SKU recommendations. Auto-shutdown schedules help for dev/test."; Docs = 'https://learn.microsoft.com/azure/advisor/advisor-cost-recommendations#optimize-virtual-machine-spend' }
                         )
                     }
@@ -3131,8 +3209,8 @@ function Invoke-FinOpsExplorer {
                     }
                     elseif ($coverage -lt 30) {
                         $guidanceItems = @(
-                            @{ Severity = 'Red'; Message = "Tag coverage is critically low at $coverage%." }
-                            @{ Severity = 'Red'; Message = "FinOps Foundation: Tags are the #1 requirement for cost allocation. Without tags, you cannot do chargeback, showback, or unit economics." }
+                            @{ Severity = 'Red'; Message = "Tag coverage is $coverage%." }
+                            @{ Severity = 'Red'; Message = 'Tags are how cost allocation assigns spend to teams and products. Without them, showback, chargeback, and unit economics have to rely on subscription and resource group names.' }
                             @{ Severity = 'Red'; Message = "Start with these 5 essential tags: CostCenter, Environment, Owner, Application, Department." }
                             @{ Severity = 'Yellow'; Message = "Use Azure Policy 'Require a tag and its value' to enforce tagging at deployment time." }
                             @{ Severity = 'Yellow'; Message = "Use 'Inherit a tag from the resource group' policy to auto-tag existing resources."; Docs = 'https://learn.microsoft.com/azure/cloud-adoption-framework/ready/azure-best-practices/resource-tagging' }
@@ -3140,23 +3218,23 @@ function Invoke-FinOpsExplorer {
                     }
                     elseif ($coverage -lt 50) {
                         $guidanceItems = @(
-                            @{ Severity = 'Red'; Message = "Tag coverage at $coverage% — below the minimum for reliable cost allocation." }
-                            @{ Severity = 'Yellow'; Message = "FinOps requires 80%+ tag coverage for meaningful chargeback. Prioritize tagging high-cost resources first." }
+                            @{ Severity = 'Red'; Message = "Tag coverage is $coverage%, too low to allocate most spend by tag." }
+                            @{ Severity = 'Yellow'; Message = 'Many FinOps teams aim for 80% or more before they rely on tags for chargeback. Tag the highest-cost resources first.' }
                             @{ Severity = 'Yellow'; Message = "Essential tags: CostCenter, Environment, Owner, Application, Department." }
                             @{ Severity = 'Yellow'; Message = "Deploy tag inheritance policies to propagate subscription/RG tags to child resources."; Docs = 'https://learn.microsoft.com/azure/cloud-adoption-framework/ready/azure-best-practices/resource-tagging' }
                         )
                     }
                     elseif ($coverage -lt 80) {
                         $guidanceItems = @(
-                            @{ Severity = 'Yellow'; Message = "Tag coverage at $coverage% — good progress, but target 80%+ for reliable cost allocation." }
+                            @{ Severity = 'Yellow'; Message = "Tag coverage is $coverage%. Tagging the highest-cost resources first brings the most spend into allocation." }
                             @{ Severity = 'Yellow'; Message = "Focus on the highest-cost untagged resources. Use Cost Management views to find them." }
                             @{ Severity = 'Yellow'; Message = "Enable tag inheritance policies to auto-apply subscription/RG tags to new resources." }
                         )
                     }
                     else {
                         $guidanceItems = @(
-                            @{ Severity = 'Green'; Message = "Tag coverage at $coverage% — strong tagging discipline." }
-                            @{ Severity = 'Green'; Message = "Enable tag-based cost allocation in Cost Management to leverage your tags for chargeback." }
+                            @{ Severity = 'Green'; Message = "Tag coverage is $coverage%." }
+                            @{ Severity = 'Green'; Message = 'Use tag-based cost allocation in Cost Management to show each team its spend.' }
                             @{ Severity = 'Green'; Message = "Consider adding a 'Criticality' tag for incident response prioritization."; Docs = 'https://learn.microsoft.com/azure/cloud-adoption-framework/ready/azure-best-practices/resource-tagging' }
                         )
                     }
@@ -3249,7 +3327,7 @@ function Invoke-FinOpsExplorer {
                         elseif ($maxUntaggedCost -gt 1000) {
                             $guidanceItems = @(
                                 @{ Severity = 'Red'; Message = "Untagged spend: $(Format-BudgetAmount -Value $maxUntaggedCost -Currency $guidanceCurrency) not allocated by '$maxUntaggedTag'. Review the missing allocation evidence." }
-                                @{ Severity = 'Red'; Message = "FinOps Impact: Untagged spend creates 'shadow IT' — no one owns it, no one optimizes it." }
+                                @{ Severity = 'Yellow'; Message = 'Spend without this tag can''t be attributed to a team, which makes it harder to review and plan for.' }
                                 @{ Severity = 'Yellow'; Message = "Use Cost Management tag views to identify the highest-cost resources missing '$maxUntaggedTag' and tag them first." }
                             )
                         }
@@ -3301,8 +3379,8 @@ function Invoke-FinOpsExplorer {
                             $previousLabel = $previousMonth.ToString('MMM yyyy', [cultureinfo]::InvariantCulture)
                             $latestLabel = $latestMonth.ToString('MMM yyyy', [cultureinfo]::InvariantCulture)
                             $guidanceItems = @(
-                                @{ Severity = $(if ($change -gt 20) { 'Red' } else { 'Yellow' }); Message = "Observed spend $direction $([math]::Abs($change))% from $previousLabel to $latestLabel ($($completedMonths[0].Currency)). The partial current month is excluded." }
-                                @{ Severity = 'Yellow'; Message = 'A change in spend can reflect usage, prices, credits, or optimization. Review the cost drivers before attributing savings.' }
+                                @{ Severity = 'Yellow'; Message = "Observed spend $direction $([math]::Abs($change))% from $previousLabel to $latestLabel ($($completedMonths[0].Currency)). The partial current month is excluded." }
+                                @{ Severity = 'Yellow'; Message = 'A change in spend can come from planned growth, new workloads, prices, credits, or optimization. Check the cost drivers before treating a rise as a problem or a drop as savings.' }
                             )
                         }
                     }
@@ -3370,8 +3448,23 @@ function Invoke-FinOpsExplorer {
                     else {
                         $guidanceItems = @(
                             @{ Severity = 'Yellow'; Message = 'No positive savings estimate is available from this scan. Review commitment usage and data access before drawing a conclusion.' }
-                            @{ Severity = 'Yellow'; Message = "FinOps Practice: Commitment discounts are the #1 cost optimization lever (30-60% savings)."; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/reservations/save-compute-costs-reservations' }
+                            @{ Severity = 'Yellow'; Message = 'Commitment discounts lower the rate for steady usage, which frees budget without changing the workload.'; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/reservations/save-compute-costs-reservations' }
                         )
+                    }
+                    $unusedTotal = [double]$data.UnusedReservationAmortized + [double]$data.UnusedSavingsPlanAmortized
+                    if ($unusedTotal -gt 0) {
+                        $guidanceItems += @{ Severity = 'Yellow'; Message = "Unused commitment cost $(Format-BudgetAmount -Value $unusedTotal -Currency $data.Currency) in $($data.Period). Check reservation scope and size, and savings plan scope, before buying more." }
+                    }
+                }
+                'Get-SavingsPlanReview' {
+                    $guidanceItems = @(foreach ($finding in @($data.Findings | Where-Object { $_ })) {
+                            @{ Severity = [string]$finding.Severity; Message = "$($finding.Finding) $($finding.NextStep)".Trim() }
+                        })
+                    if ($guidanceItems.Count -eq 0 -and $data.ActivePlanCount -gt 0) {
+                        $guidanceItems = @(@{ Severity = 'Green'; Message = 'Active savings plans used at least 95% of their commitment, none expire within 90 days without renewal, and no new plan is recommended.' })
+                    }
+                    if ($data.PlanCount -gt 0 -or $data.BestRecommendation) {
+                        $guidanceItems += @{ Severity = 'Yellow'; Message = 'Savings plans apply after reservations, to the usage with the highest discount first. Buy reservations for steady, specific VM sizes and a savings plan for the flexible rest.'; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/savings-plan/savings-plan-compute-overview' }
                     }
                 }
                 'Get-BudgetStatus' {
@@ -3380,15 +3473,15 @@ function Invoke-FinOpsExplorer {
                     $bCoverage = if ($data.BudgetCoverage) { $data.BudgetCoverage } else { 0 }
                     if ($over -gt 0) {
                         $guidanceItems = @(
-                            @{ Severity = 'Red'; Message = "$over budget(s) exceeded. Immediate review needed — spending is above approved levels." }
-                            @{ Severity = 'Red'; Message = "FinOps Action: Identify the cause (new deployments, usage spike, missing commitment) and remediate." }
-                            @{ Severity = 'Yellow'; Message = "Add action groups with alerts at 80%, 90%, 100% thresholds to catch overruns earlier next period."; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets' }
+                            @{ Severity = 'Red'; Message = "$(if ($over -eq 1) { '1 budget is' } else { "$over budgets are" }) over. Spend is above the approved amount for the period." }
+                            @{ Severity = 'Red'; Message = 'Find what drove it, such as a new deployment, a usage spike, or an expired commitment. Then agree with the budget owner whether to fund the increase or reduce the spend.' }
+                            @{ Severity = 'Yellow'; Message = 'Alerts at 80%, 90%, and 100% of the budget give owners time to act before the period ends.'; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets' }
                         )
                     }
                     elseif ($atRisk -gt 0) {
                         $guidanceItems = @(
-                            @{ Severity = 'Yellow'; Message = "$atRisk budget(s) at risk of overrun. Review forecasted spend vs. remaining budget." }
-                            @{ Severity = 'Yellow'; Message = "FinOps Practice: Proactive budget monitoring prevents end-of-period surprises. Consider cost reduction now." }
+                            @{ Severity = 'Yellow'; Message = "$(if ($atRisk -eq 1) { '1 budget is' } else { "$atRisk budgets are" }) at risk of going over. Compare the forecast with what's left of the budget." }
+                            @{ Severity = 'Yellow'; Message = 'Decide with each budget owner whether the forecast reflects planned work that needs more budget, or spend to reduce.' }
                         )
                     }
                     elseif ($data.CoverageIncomplete) {
@@ -3411,14 +3504,14 @@ function Invoke-FinOpsExplorer {
                     }
                     elseif ($bCoverage -lt 50) {
                         $guidanceItems = @(
-                            @{ Severity = 'Red'; Message = "Budget coverage is only $bCoverage%. Most subscriptions have no budget — spending is untracked." }
-                            @{ Severity = 'Red'; Message = "FinOps Foundation: Budgets are the starting point for cost accountability. Without them, there's no alerting, no forecasting, no governance." }
-                            @{ Severity = 'Yellow'; Message = "Create a budget for every subscription. Start with last month's actual spend + 10% buffer."; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets' }
+                            @{ Severity = 'Red'; Message = "$bCoverage% of subscriptions have a budget. Spend in the others has no planned amount to compare against." }
+                            @{ Severity = 'Red'; Message = 'Budgets give each owner a planned amount, and alerts as spend approaches it.' }
+                            @{ Severity = 'Yellow'; Message = 'Create a budget for each subscription. Last month''s actual spend plus 10% is one starting point.'; Docs = 'https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets' }
                         )
                     }
                     else {
                         $guidanceItems = @(
-                            @{ Severity = 'Green'; Message = "Budgets are healthy. All within thresholds with $bCoverage% coverage. Good financial governance." }
+                            @{ Severity = 'Green'; Message = "All budgets are within their thresholds, and $bCoverage% of subscriptions have one." }
                         )
                     }
                 }
@@ -3431,7 +3524,7 @@ function Invoke-FinOpsExplorer {
                     elseif ($activeAlerts -gt 0) {
                         $guidanceItems = @(
                             @{ Severity = 'Yellow'; Message = "$activeAlerts active anomaly alerts. Review to determine if they indicate unexpected spend patterns." }
-                            @{ Severity = 'Yellow'; Message = "FinOps Practice: Cost anomaly detection is an early warning system. Investigate anomalies promptly." }
+                            @{ Severity = 'Yellow'; Message = 'An anomaly can be planned, such as a new deployment, or unexpected. Check each one with its owner while the cause is recent.' }
                         )
                     }
                     elseif ($rules -eq 0) {
@@ -3464,8 +3557,8 @@ function Invoke-FinOpsExplorer {
                     }
                     elseif ($nonCompliant -gt 20) {
                         $guidanceItems = @(
-                            @{ Severity = 'Red'; Message = "$nonCompliant non-compliant resources ($compliance% compliance). Governance gaps are significant." }
-                            @{ Severity = 'Yellow'; Message = "FinOps Governance: Use 'Deny' for critical policies (e.g., required tags). Use 'Audit' first during rollout." }
+                            @{ Severity = 'Red'; Message = "$nonCompliant non-compliant resources ($compliance% compliance)." }
+                            @{ Severity = 'Yellow'; Message = 'Use Deny for critical policies, such as required tags, and start with Audit while you roll them out.' }
                             @{ Severity = 'Yellow'; Message = "Create remediation tasks for existing non-compliant resources."; Docs = 'https://learn.microsoft.com/azure/governance/policy/how-to/remediate-resources' }
                         )
                     }
@@ -3476,7 +3569,7 @@ function Invoke-FinOpsExplorer {
                     }
                     else {
                         $guidanceItems = @(
-                            @{ Severity = 'Green'; Message = "Full policy compliance ($compliance%). Strong governance posture." }
+                            @{ Severity = 'Green'; Message = "All evaluated resources are compliant ($compliance%)." }
                         )
                     }
                     if ($data.DefinitionCoverageIncomplete) {
@@ -3517,8 +3610,8 @@ function Invoke-FinOpsExplorer {
                         $highImpact = @($data.Recommendations | Where-Object { $_.Impact -eq 'High' })
                         if ($highImpact.Count -gt 5) {
                             $guidanceItems = @(
-                                @{ Severity = 'Red'; Message = "$($highImpact.Count) high-impact Advisor recommendations. Significant savings available." }
-                                @{ Severity = 'Red'; Message = "FinOps Action: Start with high-impact items — they offer the largest return for effort." }
+                                @{ Severity = 'Red'; Message = "$($highImpact.Count) high-impact Advisor recommendations. Advisor estimates the spend each one could free for other work." }
+                                @{ Severity = 'Red'; Message = 'Start with the high-impact items, which Advisor expects to free the most.' }
                                 @{ Severity = 'Yellow'; Message = "Dismiss recommendations you've evaluated to keep the list actionable. Review monthly." }
                             )
                         }
@@ -3531,7 +3624,7 @@ function Invoke-FinOpsExplorer {
                     }
                     else {
                         $guidanceItems = @(
-                            @{ Severity = 'Green'; Message = "No Advisor cost recommendations. Environment is well optimized." }
+                            @{ Severity = 'Green'; Message = 'Advisor returned no cost recommendations.' }
                         )
                     }
                 }
@@ -3539,7 +3632,7 @@ function Invoke-FinOpsExplorer {
                     if ($data -is [hashtable] -and $data.Count -gt 0) {
                         $guidanceItems = @(
                             @{ Severity = 'Green'; Message = 'Actual costs and forecasts are separate amounts. Compare subscriptions only when their currencies and reporting periods match.' }
-                            @{ Severity = 'Green'; Message = "FinOps Practice: Review actual vs. forecast regularly. Pair this data with Budget Status to track variance." }
+                            @{ Severity = 'Green'; Message = 'Compare actual spend with the forecast each month, and with Budget Status to see the variance against plan.' }
                         )
                     }
                 }
@@ -3551,11 +3644,24 @@ function Invoke-FinOpsExplorer {
                         )
                     }
                 }
+                'Get-LegacyResources' {
+                    $guidanceItems = @()
+                    if ($data.RetiredCount -gt 0) {
+                        $guidanceItems += @{ Severity = 'Red'; Message = "$(if ($data.RetiredCount -eq 1) { '1 resource is' } else { "$($data.RetiredCount) resources are" }) on a retired SKU. They run without support or an SLA, and some can't start until they move." }
+                    }
+                    $noReservations = @($data.LegacyResources | Where-Object { $_ -and $_.Status -eq 'Retiring' -and $_.Category -in @('VM size', 'Scale set size') -and $_.WhyItMatters -like '*pay-as-you-go*' }).Count
+                    if ($noReservations -gt 0) {
+                        $guidanceItems += @{ Severity = 'Yellow'; Message = "Reservations can no longer be bought or renewed for the series that $(if ($noReservations -eq 1) { '1 VM or scale set uses. Its' } else { "$noReservations VMs and scale sets use. Their" }) usage moves to pay-as-you-go rates as current reservations end, unless a savings plan for compute covers it. Current series can still be reserved."; Docs = 'https://learn.microsoft.com/azure/virtual-machines/sizes/lifecycle/retirement/retired-sizes-modernization-guide' }
+                    }
+                    if ($data.MonthlyListPriceDecrease -gt 0 -and $data.MonthlyListPriceIncrease -gt 0) {
+                        $guidanceItems += @{ Severity = 'Yellow'; Message = [string]::Format([cultureinfo]::InvariantCulture, 'At USD list prices, the moves that lower cost free about USD {0:N0} a month, and the moves that raise it need about USD {1:N0}.', [double]$data.MonthlyListPriceDecrease, [double]$data.MonthlyListPriceIncrease) }
+                    }
+                }
                 'Get-AIWorkloadMetrics' {
                     $periodLabel = if ($data.Period -eq 'MonthToDate') { 'Month to date' } elseif ($data.Period) { [string]$data.Period } else { 'Unknown period' }
                     if (-not $data.HasData) {
                         $guidanceItems = @(
-                            @{ Severity = 'Green'; Message = "No AI/LLM workloads detected. No AI-specific cost optimization needed right now." }
+                            @{ Severity = 'Green'; Message = 'No AI workloads were found in the selected subscriptions.' }
                         )
                     }
                     elseif ($data.CostIssue -or $data.RateIssue) {
@@ -3567,8 +3673,8 @@ function Invoke-FinOpsExplorer {
                         $periodLabel = if ($data.Period -eq 'MonthToDate') { 'Month to date' } elseif ($data.Period) { [string]$data.Period } else { 'Unknown period' }
                         $guidanceItems = @(
                             @{ Severity = 'Yellow'; Message = "Effective AI rate: $($data.Currency) $($data.CostPer1KTokens) per 1K tokens across $($data.TotalTokens) tokens ($periodLabel). Track this as your core AI unit-economics KPI." }
-                            @{ Severity = 'Yellow'; Message = "Compare the model deployments in the token usage table — shift high-volume traffic to cheaper SKUs (e.g., gpt-4o-mini) and reserve premium models for tasks that need them." }
-                            @{ Severity = 'Yellow'; Message = "For steady, predictable token volume, evaluate Provisioned Throughput Units (PTUs) — they can beat pay-as-you-go at scale."; Docs = 'https://learn.microsoft.com/azure/ai-services/openai/concepts/provisioned-throughput' }
+                            @{ Severity = 'Yellow'; Message = 'Compare the model deployments in the token usage table. Smaller models cost less per token, so moving high-volume tasks that don''t need a larger model frees budget for the tasks that do.' }
+                            @{ Severity = 'Yellow'; Message = 'For steady, predictable token volume, compare provisioned throughput with pay-as-you-go pricing.'; Docs = 'https://learn.microsoft.com/azure/ai-services/openai/concepts/provisioned-throughput' }
                         )
                     }
                     elseif ($data.TotalTokens -gt 0) {
@@ -3608,8 +3714,32 @@ function Invoke-FinOpsExplorer {
 
             Write-FinOpsConsole ""
         }
+        $finOpsQuietConsole = $false
+
+        # Shared by the report, ScanSummary.txt, and the terminal. A failure here never blocks the report.
+        $whereToStart = @()
+        $accessGaps = @()
+        try { $whereToStart = @(Get-FinOpsWhereToStart -Results $Results -Modules @($Modules)) }
+        catch { Write-Verbose "Where to start is unavailable: $($_.Exception.Message)" }
+        try { $accessGaps = @(Get-FinOpsAccessGap -Results $Results -Modules @($Modules) -PermissionInfo $permissionInfo) }
+        catch { Write-Verbose "Access gaps are unavailable: $($_.Exception.Message)" }
+        $spendLine = $null
+        try {
+            if ($Results.ContainsKey('Get-CostTrend') -and -not $Results.ContainsKey('_error_Get-CostTrend') -and $Results['Get-CostTrend'].Months) {
+                $spendTrend = $Results['Get-CostTrend']
+                $spendEnd = if ($spendTrend.CostPeriodEndUtc) { ([datetime]$spendTrend.CostPeriodEndUtc).ToUniversalTime() } else { [datetime]::UtcNow }
+                $spendChange = Get-FinOpsMonthChange -Months @($spendTrend.Months) -PeriodEndUtc $spendEnd
+                if ($spendChange) {
+                    $spendLine = "Spend, last full month ($($spendChange.Month)): $(Format-BudgetAmount -Value $spendChange.Cost -Currency $spendChange.Currency), $(Format-FinOpsTrendText -Change $spendChange.Change -Comparison "from $($spendChange.PreviousMonth)")$(if ($spendTrend.CoverageIncomplete -ne $false) { ' (coverage not verified)' })"
+                }
+            }
+        }
+        catch { Write-Verbose "The spend trend is unavailable: $($_.Exception.Message)" }
 
         $exportDir = $null
+        $scanEvidence = @()
+        $reportWritten = $false
+        $csvCount = 0
         try {
             $exportDir = New-FinOpsReportDirectory -OutputPath $ExportPath -ErrorAction Stop
 
@@ -3664,6 +3794,7 @@ h3 { color: var(--navy); font-size: 12px; font-weight: 600; letter-spacing: 0.1e
 .summary-card { background: var(--surface); border: 1px solid var(--light-gray); border-top: 3px solid var(--blue); border-radius: 6px; padding: 12px 18px; min-width: 170px; }
 .summary-card .label { color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.1em; }
 .summary-card .value { font-size: 24px; font-weight: 600; color: var(--navy); margin-top: 2px; }
+.summary-card .card-note { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 2px solid var(--light-gray); margin: 22px 0 0 0; position: sticky; top: 0; background: #FFFFFF; z-index: 10; }
 .tab { font: inherit; font-size: 12px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); background: none; border: 0; border-bottom: 3px solid transparent; margin-bottom: -2px; padding: 11px 16px; cursor: pointer; }
 .tab:hover { color: var(--energy-blue); background: var(--surface); }
@@ -3691,6 +3822,10 @@ tr:hover td { background: var(--surface); }
 .story-meta { display: grid; grid-template-columns: minmax(7rem, 11rem) minmax(0, 1fr); gap: 8px 16px; margin: 20px 0; font-size: 13px; }
 .story-meta dt { font-weight: 600; color: var(--muted); }
 .story-meta dd { margin: 0; overflow-wrap: anywhere; }
+.start-list { margin: 12px 0 20px; padding-left: 1.6rem; }
+.start-list li { margin: 0 0 14px; padding-left: 4px; }
+.start-list li p { margin: 4px 0 0; font-size: 13px; }
+.start-list .start-next { color: var(--muted); }
 .table-scroll { width: 100%; max-width: 100%; overflow-x: auto; }
 .report-table { table-layout: fixed; min-width: 48rem; }
 .report-table td { overflow-wrap: break-word; word-break: normal; }
@@ -3710,10 +3845,13 @@ tr:hover td { background: var(--surface); }
 .trend-series h4 { font-size: 15px; margin: 16px 0 8px; overflow-wrap: anywhere; }
 .trend-series code { font-size: 12px; overflow-wrap: anywhere; }
 .trend-status { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-.table-trend { min-width: 30rem; }
-.table-trend th:nth-child(1) { width: 45%; }
-.table-trend th:nth-child(2) { width: 35%; text-align: right; }
-.table-trend th:nth-child(3) { width: 20%; }
+.table-trend { min-width: 34rem; }
+.table-trend th:nth-child(1) { width: 30%; }
+.table-trend th:nth-child(2) { width: 28%; text-align: right; }
+.table-trend th:nth-child(3) { width: 26%; }
+.table-trend th:nth-child(4) { width: 16%; }
+.table-trend .trend { margin-left: 0; }
+.trend-note { color: var(--muted); font-size: 12px; }
 .table-tags { min-width: 50rem; }
 .table-tags col:nth-child(1) { width: 26%; }
 .table-tags col:nth-child(2) { width: 12%; }
@@ -3731,6 +3869,13 @@ tr:hover td { background: var(--surface); }
 .table-cost-summary col:nth-child(3) { width: 25%; }
 .table-cost-summary col:nth-child(4) { width: 18%; }
 .table-cost-summary col:nth-child(5) { width: 16%; }
+.table-cost-summary.has-trend { min-width: 72rem; }
+.table-cost-summary.has-trend col:nth-child(1) { width: 21%; }
+.table-cost-summary.has-trend col:nth-child(2) { width: 14%; }
+.table-cost-summary.has-trend col:nth-child(3) { width: 19%; }
+.table-cost-summary.has-trend col:nth-child(4) { width: 19%; }
+.table-cost-summary.has-trend col:nth-child(5) { width: 14%; }
+.table-cost-summary.has-trend col:nth-child(6) { width: 13%; }
 .table-cost-drivers { min-width: 64rem; }
 .table-cost-drivers col:nth-child(1) { width: 20%; }
 .table-cost-drivers col:nth-child(2) { width: 36%; }
@@ -3836,6 +3981,42 @@ h2[id] { scroll-margin-top: 85px; }
 }
 .no-data { color: var(--muted); font-style: italic; padding: 8px 0; }
 .money { color: var(--success); font-weight: 600; }
+.money-needs { color: var(--ink); }
+/* Trend chips: neutral for spend, which can rise by plan; tinted only where one direction is better. */
+.trend { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; padding: 0 8px 0 6px; border-radius: 999px; background: #EDEDEA; color: var(--muted); font-size: 11.5px; font-weight: 600; line-height: 19px; white-space: nowrap; vertical-align: 1px; font-variant-numeric: tabular-nums; }
+.trend-arrow { font-size: 8px; line-height: 1; }
+.trend-good { background: #E1F1DF; color: var(--success); }
+.trend-bad { background: #FBE5E2; color: var(--danger); }
+td > .trend:first-child { margin-left: 0; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
+.spend-headline { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; margin: 14px 0 4px; }
+.spend-headline .label { flex-basis: 100%; color: var(--muted); font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+.spend-headline .figure { color: var(--navy); font-size: 26px; font-weight: 300; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.trend-cell { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 2px 0; }
+/* Legacy Resources: each row reads as a decision, what it costs, and the evidence. */
+.table-legacy { min-width: 76rem; }
+.table-legacy col:nth-child(1) { width: 17%; }
+.table-legacy col:nth-child(2) { width: 11%; }
+.table-legacy col:nth-child(3) { width: 24%; }
+.table-legacy col:nth-child(4) { width: 25%; }
+.table-legacy col:nth-child(5) { width: 23%; }
+.table-legacy td { font-size: 12.5px; line-height: 1.45; }
+.legacy-name { display: block; font-weight: 600; color: var(--ink); }
+.legacy-sub { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.legacy-status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; white-space: nowrap; }
+.legacy-status::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--light-gray); }
+.legacy-status.urgency-high { color: var(--danger); }
+.legacy-status.urgency-high::before { background: var(--danger); }
+.legacy-status.urgency-medium { color: var(--warning); }
+.legacy-status.urgency-medium::before { background: var(--warning); }
+.legacy-status.urgency-low::before { background: var(--blue); }
+.legacy-status.not-retiring { color: var(--muted); font-weight: 400; }
+.legacy-evidence { display: inline-block; margin-top: 5px; color: var(--blue); font-size: 12px; font-weight: 600; text-decoration: none; }
+.legacy-evidence:hover, .legacy-evidence:focus { text-decoration: underline; }
+.cost-delta { display: block; margin-bottom: 3px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cost-delta.needs { color: var(--ink); }
+.cost-delta.frees { color: var(--success); }
+.cost-delta.even { color: var(--muted); font-weight: 400; }
 .tag-error { background: #FDF3F2; border: 1px solid #F1C9C4; border-left: 4px solid var(--danger); border-radius: 0 4px 4px 0; padding: 11px 16px; margin: 8px 0; }
 .error-hint { color: var(--warning); font-size: 12px; }
 .footer { color: var(--muted); font-size: 12px; margin-top: 40px; border-top: 1px solid var(--light-gray); padding-top: 14px; }
@@ -3903,6 +4084,7 @@ h2[id] { scroll-margin-top: 85px; }
                             'Actual cost or billing currency unavailable.' = [System.Collections.Generic.List[string]]::new()
                             'Observed period not recorded.'                = [System.Collections.Generic.List[string]]::new()
                             'Full-month forecast unavailable.'             = [System.Collections.Generic.List[string]]::new()
+                            'Full-month forecast not in hub data; hubs hold actual cost only.' = [System.Collections.Generic.List[string]]::new()
                         }
                         foreach ($entry in $scanData.GetEnumerator()) {
                             $entryName = if ($entry.Value.Name) { [string]$entry.Value.Name } elseif ($subNameLookup.ContainsKey($entry.Key)) { $subNameLookup[$entry.Key] } else { [string]$entry.Key }
@@ -3914,7 +4096,12 @@ h2[id] { scroll-margin-top: 85px; }
                             if (-not $entry.Value.ActualPeriod -or $entry.Value.ActualPeriod -eq 'Unknown') {
                                 $costGaps['Observed period not recorded.'].Add($entryName)
                             }
-                            if (-not $explained -and (-not $entry.Value.ForecastSource -or $entry.Value.ForecastSource -in @('Actual', 'Unavailable') -or
+                            # A month that has ended needs no forecast.
+                            if ($entry.Value.ForecastSource -eq 'Month complete') { continue }
+                            if (-not $explained -and $entry.Value.ForecastSource -eq 'Not in hub data') {
+                                $costGaps['Full-month forecast not in hub data; hubs hold actual cost only.'].Add($entryName)
+                            }
+                            elseif (-not $explained -and (-not $entry.Value.ForecastSource -or $entry.Value.ForecastSource -in @('Actual', 'Unavailable') -or
                                     (Format-BudgetAmount -Value $entry.Value.Forecast -Currency $entry.Value.Currency) -eq 'Unavailable')) {
                                 $costGaps['Full-month forecast unavailable.'].Add($entryName)
                             }
@@ -3994,7 +4181,7 @@ h2[id] { scroll-margin-top: 85px; }
 
             if ($hasStory) {
                 [void]$htmlSb.Append('<section id="tab-FinOpsStory" class="tabpane active" role="tabpanel">')
-                [void]$htmlSb.Append('<p class="story-intro">Observed spend, opportunities, and evidence gaps for the selected subscriptions. Estimates are not realized savings, and unavailable data is not treated as zero.</p>')
+                [void]$htmlSb.Append('<p class="story-intro">What the selected subscriptions spend, where money could be freed for other priorities, where added spend is needed to keep resources supported, and where the evidence has gaps. Amounts are estimates, not realized savings, and unavailable data isn''t treated as zero.</p>')
                 $tenantIds = @($Subscriptions | ForEach-Object { $_.TenantId } | Where-Object { $_ } | Select-Object -Unique)
                 $tenantLabel = if ($tenantIds.Count -gt 0) { $tenantIds -join ', ' } else { 'Not recorded' }
                 $scopeLabel = if ($Subscriptions) { @($Subscriptions | ForEach-Object { "$($_.Name) [$($_.Id)]" }) -join '; ' } else { 'Not recorded' }
@@ -4012,31 +4199,93 @@ h2[id] { scroll-margin-top: 85px; }
                 [void]$htmlSb.Append('</dd>')
                 [void]$htmlSb.Append("<dt>Primary cost source</dt><dd>$([System.Net.WebUtility]::HtmlEncode($(if ($DataSourceLabel) { $DataSourceLabel } else { 'Not recorded' })))</dd>")
                 [void]$htmlSb.Append('</dl>')
+                [void]$htmlSb.Append('<h2 id="where-to-start">Where to start</h2>')
+                if ($whereToStart.Count -gt 0) {
+                    $rankedByAmount = @($whereToStart | Where-Object { $null -ne $_.MonthlyAmount -and $_.Kind -ne 'Needs' } | ForEach-Object Currency | Select-Object -Unique).Count -le 1
+                    $rankText = if ($rankedByAmount) { 'Ranked by the monthly spend each step could free for other priorities. Steps that need added spend, such as moving off retiring SKUs, come next, then steps without an amount.' } else { 'Amounts use more than one currency, so steps keep a fixed order: commitments, Advisor, orphaned resources, unused savings plans, and Azure Hybrid Benefit, then steps that need added spend.' }
+                    [void]$htmlSb.Append("<p class=`"story-note`">$rankText Estimates can overlap (Advisor can also flag an orphaned disk), so don't add them together. Each item links to the scan with the detail.</p>")
+                    [void]$htmlSb.Append('<ol class="start-list">')
+                    foreach ($item in $whereToStart) {
+                        $amountClass = if ($item.Kind -eq 'Needs') { 'money money-needs' } else { 'money' }
+                        $itemAmount = if ($item.AmountText) { " <span class=`"$amountClass`">$([System.Net.WebUtility]::HtmlEncode([string]$item.AmountText))</span>" } else { '' }
+                        [void]$htmlSb.Append("<li><a class=`"report-jump`" data-target=`"$([System.Net.WebUtility]::HtmlEncode($item.Target))`" href=`"#$([System.Net.WebUtility]::HtmlEncode($item.Anchor))`"><strong>$([System.Net.WebUtility]::HtmlEncode([string]$item.Title))</strong></a>$itemAmount")
+                        [void]$htmlSb.Append("<p>$([System.Net.WebUtility]::HtmlEncode([string]$item.Detail))</p><p class=`"start-next`">Next step: $([System.Net.WebUtility]::HtmlEncode([string]$item.NextStep))</p></li>")
+                    }
+                    [void]$htmlSb.Append('</ol>')
+                }
+                else {
+                    [void]$htmlSb.Append('<p class="no-data">The selected scans found no money to free and no flagged items. That isn''t proof there''s nothing to act on; check the scans with gaps under Scan status.</p>')
+                }
+                if ($accessGaps.Count -gt 0) {
+                    [void]$htmlSb.Append('<div class="guidance yellow"><strong>Access limited some scans.</strong> A role assignment would fill these gaps:<ul>')
+                    foreach ($gap in $accessGaps) {
+                        [void]$htmlSb.Append("<li>$([System.Net.WebUtility]::HtmlEncode([string]$gap.Role)): $([System.Net.WebUtility]::HtmlEncode((@($gap.Scans) -join ', ')))</li>")
+                    }
+                    [void]$htmlSb.Append('</ul></div>')
+                }
                 [void]$htmlSb.Append('<h2>Observed spend</h2>')
+                # Cost Trend's full months give the scope and each subscription a month-over-month comparison.
+                $trendData = if ($Results.ContainsKey('Get-CostTrend') -and -not $Results.ContainsKey('_error_Get-CostTrend')) { $Results['Get-CostTrend'] } else { $null }
+                $trendEnd = if ($trendData -and $trendData.CostPeriodEndUtc) { ([datetime]$trendData.CostPeriodEndUtc).ToUniversalTime() } else { [datetime]::UtcNow }
+                $trendMonthStart = [datetime]::new($trendEnd.Year, $trendEnd.Month, 1)
+                $scopeChange = if ($trendData) { Get-FinOpsMonthChange -Months @($trendData.Months) -PeriodEndUtc $trendEnd } else { $null }
+                if ($scopeChange) {
+                    $scopeName = if ($trendData.CoverageIncomplete -eq $false) { 'selected scope' } else { 'returned rows; coverage not verified' }
+                    [void]$htmlSb.Append("<div class=`"spend-headline`"><span class=`"label`">Last full month, $([System.Net.WebUtility]::HtmlEncode($scopeChange.Month)) ($([System.Net.WebUtility]::HtmlEncode($scopeName)))</span><span class=`"figure`">$([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $scopeChange.Cost -Currency $scopeChange.Currency)))</span>$(ConvertTo-FinOpsTrendHtml -Change $scopeChange.Change -Comparison "from $($scopeChange.PreviousMonth)")</div>")
+                    [void]$htmlSb.Append('<p class="story-note">Arrows compare a full month with the month before. They stay neutral, because a rise can be planned investment, such as a new workload.</p>')
+                }
+                $latestFull = @{}
+                $subscriptionChanges = @{}
+                if ($trendData -and $trendData.BySubscription) {
+                    foreach ($trendKey in @($trendData.BySubscription.Keys)) {
+                        $trendMonths = @($trendData.BySubscription[$trendKey] | Where-Object { $_ })
+                        $latest = @($trendMonths | Where-Object { $_.MonthDate -and ([datetime]$_.MonthDate) -lt $trendMonthStart } | Sort-Object { [datetime]$_.MonthDate } -Descending | Select-Object -First 1)
+                        if ($latest.Count -gt 0) { $latestFull[([string]$trendKey).ToLowerInvariant()] = $latest[0] }
+                        $monthChange = Get-FinOpsMonthChange -Months $trendMonths -PeriodEndUtc $trendEnd
+                        if ($monthChange) { $subscriptionChanges[([string]$trendKey).ToLowerInvariant()] = $monthChange }
+                    }
+                }
                 $costData = $Results['Get-CostData']
                 if (-not $Results.ContainsKey('_error_Get-CostData') -and $costData -is [System.Collections.IDictionary] -and $costData.Count -gt 0) {
+                    $showTrend = $latestFull.Count -gt 0
                     [void]$htmlSb.Append((ConvertTo-ReportTableControlHtml -TableId 'table-story-costs' -Title 'observed spend' -RowCount $costData.Count))
-                    [void]$htmlSb.Append('<div class="table-scroll"><table class="report-table table-cost-summary" id="table-story-costs"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">Subscription</th><th scope="col">Actual cost</th><th scope="col">Observed period</th><th scope="col">Full-month forecast</th><th scope="col">Forecast source</th></tr></thead><tbody>')
+                    if ($showTrend) {
+                        [void]$htmlSb.Append('<div class="table-scroll"><table class="report-table table-cost-summary has-trend" id="table-story-costs"><colgroup><col><col><col><col><col><col></colgroup><thead><tr><th scope="col">Subscription</th><th scope="col">Actual cost</th><th scope="col">Observed period</th><th scope="col">Last full month</th><th scope="col">Full-month forecast</th><th scope="col">Forecast source</th></tr></thead><tbody>')
+                    }
+                    else {
+                        [void]$htmlSb.Append('<div class="table-scroll"><table class="report-table table-cost-summary" id="table-story-costs"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">Subscription</th><th scope="col">Actual cost</th><th scope="col">Observed period</th><th scope="col">Full-month forecast</th><th scope="col">Forecast source</th></tr></thead><tbody>')
+                    }
                     foreach ($entry in $costData.GetEnumerator() | Sort-Object Key) {
                         $currency = if ($entry.Value.Currency -eq 'Mixed') { '' } else { [string]$entry.Value.Currency }
                         $forecastSource = if ($entry.Value.ForecastSource) { [string]$entry.Value.ForecastSource } else { 'Unavailable' }
-                        $forecastText = if ($forecastSource -in @('Unavailable', 'Actual')) { 'Unavailable' } else { Format-BudgetAmount -Value $entry.Value.Forecast -Currency $currency }
-                        $cells = @(
-                            $(if ($entry.Value.Name) { [string]$entry.Value.Name } elseif ($subNameLookup.ContainsKey($entry.Key)) { $subNameLookup[$entry.Key] } else { [string]$entry.Key })
-                            (Format-BudgetAmount -Value $entry.Value.Actual -Currency $currency)
-                            $(if ($entry.Value.ActualPeriod) { [string]$entry.Value.ActualPeriod } else { 'Not recorded' })
-                            $forecastText
-                            $forecastSource
-                        )
+                        $forecastText = Format-CostForecast -Entry $entry.Value -Currency $currency
+                        $cellsHtml = [System.Collections.Generic.List[string]]::new()
+                        $cellsHtml.Add([System.Net.WebUtility]::HtmlEncode($(if ($entry.Value.Name) { [string]$entry.Value.Name } elseif ($subNameLookup.ContainsKey($entry.Key)) { $subNameLookup[$entry.Key] } else { [string]$entry.Key })))
+                        $cellsHtml.Add([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $entry.Value.Actual -Currency $currency)))
+                        $cellsHtml.Add([System.Net.WebUtility]::HtmlEncode($(if ($entry.Value.ActualPeriod) { [string]$entry.Value.ActualPeriod } else { 'Not recorded' })))
+                        if ($showTrend) {
+                            $subscriptionKey = ([string]$entry.Key).ToLowerInvariant()
+                            $fullMonth = $latestFull[$subscriptionKey]
+                            $fullMonthHtml = if ($fullMonth) {
+                                $fullMonthChange = $subscriptionChanges[$subscriptionKey]
+                                $chip = if ($fullMonthChange) { ConvertTo-FinOpsTrendHtml -Change $fullMonthChange.Change -Comparison "from $($fullMonthChange.PreviousMonth)" } else { '' }
+                                "<span class=`"trend-cell`" title=`"$([System.Net.WebUtility]::HtmlEncode(([datetime]$fullMonth.MonthDate).ToString('MMM yyyy', [cultureinfo]::InvariantCulture)))`">$([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $fullMonth.Cost -Currency $fullMonth.Currency)))$chip</span>"
+                            }
+                            else { 'Not in Cost Trend' }
+                            $cellsHtml.Add($fullMonthHtml)
+                        }
+                        $cellsHtml.Add([System.Net.WebUtility]::HtmlEncode($forecastText))
+                        $cellsHtml.Add([System.Net.WebUtility]::HtmlEncode($forecastSource))
+                        $numericCells = if ($showTrend) { @(1, 3, 4) } else { @(1, 3) }
                         [void]$htmlSb.Append('<tr>')
-                        for ($cellIndex = 0; $cellIndex -lt $cells.Count; $cellIndex++) {
-                            $cellClass = if ($cellIndex -in @(1, 3)) { ' class="numeric-cell"' } else { '' }
-                            [void]$htmlSb.Append("<td$cellClass>$([System.Net.WebUtility]::HtmlEncode([string]$cells[$cellIndex]))</td>")
+                        for ($cellIndex = 0; $cellIndex -lt $cellsHtml.Count; $cellIndex++) {
+                            $cellClass = if ($cellIndex -in $numericCells) { ' class="numeric-cell"' } else { '' }
+                            [void]$htmlSb.Append("<td$cellClass>$($cellsHtml[$cellIndex])</td>")
                         }
                         [void]$htmlSb.Append('</tr>')
                     }
                     [void]$htmlSb.Append('</tbody></table></div>')
-                    [void]$htmlSb.Append('<p class="story-note">Amounts remain separate by subscription, currency, and reported period. Forecasts are separate full-month estimates, not amounts to add to actual cost.</p>')
+                    [void]$htmlSb.Append("<p class=`"story-note`">Amounts remain separate by subscription, currency, and reported period. Forecasts are separate full-month estimates, not amounts to add to actual cost.$(if ($showTrend) { ' Last full month comes from Cost Trend; hover over an amount to see the month.' })</p>")
                     if ($Results['_source_Hub'].CoverageIncomplete) { [void]$htmlSb.Append("<p class=`"guidance yellow`">$([System.Net.WebUtility]::HtmlEncode([string]$Results['_source_Hub'].Note))</p>") }
                 }
                 else { [void]$htmlSb.Append('<p class="no-data">Subscription cost totals are unavailable in this run. Other scan results do not establish a zero-spend baseline.</p>') }
@@ -4308,7 +4557,7 @@ h2[id] { scroll-margin-top: 85px; }
                                     Subscription   = $sl
                                     Actual         = Format-BudgetAmount -Value $_.Value.Actual -Currency $_.Value.Currency
                                     ActualPeriod   = if ($_.Value.ActualPeriod) { $_.Value.ActualPeriod } else { 'Current month' }
-                                    Forecast       = if ($_.Value.ForecastSource -eq 'Actual') { 'Unavailable' } else { Format-BudgetAmount -Value $_.Value.Forecast -Currency $_.Value.Currency }
+                                    Forecast       = Format-CostForecast -Entry $_.Value
                                     ForecastSource = if ($_.Value.ForecastSource) { $_.Value.ForecastSource } else { 'Unavailable' }
                                     Currency       = $_.Value.Currency
                                 }
@@ -4430,12 +4679,24 @@ h2[id] { scroll-margin-top: 85px; }
                             [void]$htmlSb.Append("<div class=`"trend-series`" data-trend-series=`"$encodedId`" data-trend-label=`"$encodedLabel`"$hidden><h4>$encodedLabel</h4>")
                             if ($series.Id -ne 'aggregate') { [void]$htmlSb.Append("<p><code>$encodedId</code></p>") }
                             if ($series.Months.Count -gt 0) {
-                                [void]$htmlSb.Append('<div class="table-scroll"><table class="report-table table-trend"><thead><tr><th scope="col">Month</th><th scope="col">Cost</th><th scope="col">Currency</th></tr></thead><tbody>')
+                                [void]$htmlSb.Append('<div class="table-scroll"><table class="report-table table-trend"><thead><tr><th scope="col">Month</th><th scope="col">Cost</th><th scope="col">Change</th><th scope="col">Currency</th></tr></thead><tbody>')
+                                $previousTrendMonth = $null
                                 foreach ($trendMonth in ($series.Months | Sort-Object MonthDate)) {
                                     $monthLabel = [string]$trendMonth.Month
-                                    if ($null -ne $partialMonth -and $trendMonth.MonthDate -and ([datetime]$trendMonth.MonthDate).Date -eq $partialMonth) { $monthLabel += ' (partial)' }
+                                    $isPartial = $null -ne $partialMonth -and $trendMonth.MonthDate -and ([datetime]$trendMonth.MonthDate).Date -eq $partialMonth
+                                    if ($isPartial) { $monthLabel += ' (partial)' }
                                     $amount = Format-BudgetAmount -Value $trendMonth.Cost -Currency $trendMonth.Currency
-                                    [void]$htmlSb.Append("<tr><td>$([System.Net.WebUtility]::HtmlEncode($monthLabel))</td><td class=`"numeric-cell`">$([System.Net.WebUtility]::HtmlEncode($amount))</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$trendMonth.Currency))</td></tr>")
+                                    # Only whole, consecutive months in one currency are compared.
+                                    $changeHtml = ''
+                                    if ($isPartial) { $changeHtml = '<span class="trend-note">Not compared, partial month</span>' }
+                                    elseif ($previousTrendMonth -and $previousTrendMonth.MonthDate -and $trendMonth.MonthDate -and
+                                        ([datetime]$previousTrendMonth.MonthDate).AddMonths(1).ToString('yyyy-MM') -eq ([datetime]$trendMonth.MonthDate).ToString('yyyy-MM') -and
+                                        [string]$trendMonth.Currency -and [string]$trendMonth.Currency -ne 'Mixed' -and [string]$previousTrendMonth.Currency -eq [string]$trendMonth.Currency) {
+                                        $monthChange = Get-FinOpsChange -Current $trendMonth.Cost -Previous $previousTrendMonth.Cost
+                                        if ($monthChange) { $changeHtml = ConvertTo-FinOpsTrendHtml -Change $monthChange -Comparison "from $(([datetime]$previousTrendMonth.MonthDate).ToString('MMM yyyy', [cultureinfo]::InvariantCulture))" }
+                                    }
+                                    [void]$htmlSb.Append("<tr><td>$([System.Net.WebUtility]::HtmlEncode($monthLabel))</td><td class=`"numeric-cell`">$([System.Net.WebUtility]::HtmlEncode($amount))</td><td>$changeHtml</td><td>$([System.Net.WebUtility]::HtmlEncode([string]$trendMonth.Currency))</td></tr>")
+                                    $previousTrendMonth = $trendMonth
                                 }
                                 [void]$htmlSb.Append('</tbody></table></div>')
                             }
@@ -4445,7 +4706,9 @@ h2[id] { scroll-margin-top: 85px; }
                         [void]$htmlSb.Append('</div>')
                     }
                     'Get-ReservationAdvice' {
-                        [void]$notesSb.Append("<p>Est. annual savings: $([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency)))</p>")
+                        $freeText = Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency
+                        $freeHtml = if ($freeText -ne 'Unavailable') { '<p>Could free about <span class="money">' + [System.Net.WebUtility]::HtmlEncode($freeText) + '</span> a year, estimated</p>' } else { '<p>The estimated annual amount is unavailable.</p>' }
+                        [void]$notesSb.Append($freeHtml)
                         if ($data.CostIssue) { $tableNote = [string]$data.CostIssue }
 
                         # Wrapping a null in @() yields a one-element array, so filter before counting.
@@ -4525,8 +4788,117 @@ h2[id] { scroll-margin-top: 85px; }
                         [void]$notesSb.Append("<p>RI: $([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $data.RISavingsMonthToDate -Currency $data.Currency))) &nbsp;|&nbsp; SP: $([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $data.SPSavingsMonthToDate -Currency $data.Currency)))</p>")
                         [void]$notesSb.Append("<p>AHB: <span class=`"money`">$([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $data.AHBSavingsMonthly -Currency $data.AHBCurrency)))</span> ($([System.Net.WebUtility]::HtmlEncode([string]$data.AHBPeriod)))</p>")
                         if ($data.AHBIssue) { [void]$notesSb.Append("<p>$([System.Net.WebUtility]::HtmlEncode([string]$data.AHBIssue))</p>") }
+                        if ($null -ne $data.UnusedReservationAmortized -or $null -ne $data.UnusedSavingsPlanAmortized) {
+                            [void]$notesSb.Append("<p>Unused commitment ($([System.Net.WebUtility]::HtmlEncode([string]$data.Period))): reservations $([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $data.UnusedReservationAmortized -Currency $data.Currency))) &nbsp;|&nbsp; savings plans $([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $data.UnusedSavingsPlanAmortized -Currency $data.Currency)))</p>")
+                        }
+                        if ($null -ne $data.CommitmentCoveragePct) {
+                            [void]$notesSb.Append("<p>Compute covered by commitments: $([System.Net.WebUtility]::HtmlEncode([string]$data.CommitmentCoveragePct))%</p>")
+                            if ($data.CoverageBasis) { [void]$notesSb.Append("<p class=`"story-note`">$([System.Net.WebUtility]::HtmlEncode([string]$data.CoverageBasis))</p>") }
+                        }
                         if ($data.CoverageIncomplete -and $data.Note) { [void]$notesSb.Append("<p class=`"guidance yellow`">$([System.Net.WebUtility]::HtmlEncode([string]$data.Note))</p>") }
                         if ($data.EstimateBasis) { [void]$notesSb.Append("<p class=`"story-note`">$([System.Net.WebUtility]::HtmlEncode([string]$data.EstimateBasis))</p>") }
+                    }
+                    'Get-SavingsPlanReview' {
+                        $encode = { param($Text) [System.Net.WebUtility]::HtmlEncode([string]$Text) }
+                        $percent = { param($Value) if ($null -ne $Value) { "$Value%" } else { 'Unavailable' } }
+                        $appendTable = {
+                            param([string]$Id, [string]$Title, [string[]]$Headers, [object[]]$Cells, [int[]]$Numeric)
+                            [void]$htmlSb.Append("<h3>$(& $encode $Title)</h3>")
+                            [void]$htmlSb.Append((ConvertTo-ReportTableControlHtml -TableId $Id -Title $Title.ToLowerInvariant() -RowCount $Cells.Count))
+                            [void]$htmlSb.Append("<div class=`"table-scroll`"><table class=`"report-table`" id=`"$Id`"><thead><tr>")
+                            foreach ($header in $Headers) { [void]$htmlSb.Append("<th scope=`"col`">$(& $encode $header)</th>") }
+                            [void]$htmlSb.Append('</tr></thead><tbody>')
+                            foreach ($row in $Cells) {
+                                [void]$htmlSb.Append('<tr>')
+                                for ($ci = 0; $ci -lt $row.Count; $ci++) {
+                                    $cellClass = if ($ci -in $Numeric) { ' class="numeric-cell"' } else { '' }
+                                    [void]$htmlSb.Append("<td$cellClass>$(& $encode $row[$ci])</td>")
+                                }
+                                [void]$htmlSb.Append('</tr>')
+                            }
+                            [void]$htmlSb.Append('</tbody></table></div>')
+                        }
+
+                        $termText = { param($Value) switch -Regex ([string]$Value) { '^P1Y$' { '1 year'; break } '^P(\d+)Y$' { "$($Matches[1]) years"; break } default { [string]$Value } } }
+                        $perHour = { param($Value, $Currency) if ($null -ne $Value) { '{0} {1:#,0.00#}' -f $Currency, [double]$Value } else { 'Unavailable' } }
+                        $periodSource = { param($Info) if ($Info.Source) { "$($Info.Period), $($Info.Source)" } else { [string]$Info.Period } }
+                        $spSavings = $data.Savings
+                        if ($spSavings -and $spSavings.Measured) {
+                            [void]$notesSb.Append("<p>Net savings ($(& $encode (& $periodSource $spSavings))): <span class=`"money`">$(& $encode (Format-BudgetAmount -Value $spSavings.NetSavings -Currency $spSavings.Currency))</span></p>")
+                            [void]$notesSb.Append("<p>Without the plans, the usage they covered would have cost $(& $encode (Format-BudgetAmount -Value $spSavings.OnDemandEquivalent -Currency $spSavings.Currency)) at your negotiated rates. With them it cost $(& $encode (Format-BudgetAmount -Value $spSavings.CoveredCost -Currency $spSavings.Currency)), a saving of $(& $encode (Format-BudgetAmount -Value $spSavings.GrossSavings -Currency $spSavings.Currency)). $(& $encode (Format-BudgetAmount -Value $spSavings.UnusedCost -Currency $spSavings.Currency)) of commitment went unused, so the net saving is $(& $encode (Format-BudgetAmount -Value $spSavings.NetSavings -Currency $spSavings.Currency))$(if ($null -ne $spSavings.SavingsRate) { ", $(& $encode $spSavings.SavingsRate)% of what the covered usage would have cost" }).</p>")
+                        }
+                        elseif ($spSavings) {
+                            [void]$notesSb.Append("<p>Covered cost ($(& $encode (& $periodSource $spSavings))): $(& $encode (Format-BudgetAmount -Value $spSavings.CoveredCost -Currency $spSavings.Currency)). Unused commitment: $(& $encode (Format-BudgetAmount -Value $spSavings.UnusedCost -Currency $spSavings.Currency)).</p>")
+                        }
+                        # When the list can't be read, a count of zero would suggest there are no plans; the gap explains instead.
+                        if ($data.PlanAccess -notin @('Denied', 'Failed')) { [void]$notesSb.Append("<p>Savings plans: $($data.PlanCount) visible, $($data.ActivePlanCount) active.</p>") }
+                        if ($null -ne $data.HourlyCommitmentTotal) {
+                            [void]$notesSb.Append("<p>Hourly commitment, active plans: <span class=`"money`">$(& $encode (& $perHour $data.HourlyCommitmentTotal $data.CommitmentCurrency))</span> an hour</p>")
+                        }
+                        if ($null -ne $data.Utilization30Day) {
+                            [void]$notesSb.Append("<p>30-day utilization: $(& $encode $data.Utilization30Day)%, weighted by hourly commitment. Unused commitment in 30 days: <span class=`"money`">$(& $encode (Format-BudgetAmount -Value $data.UnusedCost30Day -Currency $data.CommitmentCurrency))</span></p>")
+                        }
+                        if ($data.Coverage -and $null -ne $data.Coverage.Pct) {
+                            [void]$notesSb.Append("<p>Compute covered by reservations and savings plans ($(& $encode (& $periodSource $data.Coverage))): $(& $encode $data.Coverage.Pct)%</p><p class=`"story-note`">$(& $encode $data.Coverage.Basis)</p>")
+                        }
+                        if ($spSavings.Note) { [void]$notesSb.Append("<p class=`"story-note`">$(& $encode $spSavings.Note)</p>") }
+                        if (@($data.SourcesRead).Count -gt 0) { [void]$notesSb.Append("<p class=`"story-note`">Read from: $(& $encode (@($data.SourcesRead) -join ', ')).</p>") }
+                        foreach ($gap in @($data.AccessGaps)) { [void]$notesSb.Append("<p class=`"guidance yellow`">$(& $encode $gap)</p>") }
+
+                        # Active plans first, least used first; expired and cancelled plans last.
+                        $planRows = @($data.Plans | Where-Object { $_ } | Sort-Object @{ Expression = { if ($_.Active) { 0 } else { 1 } } }, @{ Expression = { if ($null -ne $_.Utilization30Day) { [double]$_.Utilization30Day } else { 101 } } }, Name)
+                        $savingsMeasured = @($planRows | Where-Object { $null -ne $_.MeasuredSavings }).Count -gt 0
+                        $savingsPeriod = @($planRows | Where-Object { $_.SavingsPeriod } | ForEach-Object SavingsPeriod | Select-Object -Unique)
+                        $planCells = @(foreach ($plan in $planRows) {
+                                $state = switch -Regex ([string]$plan.State) { '^Succeeded$' { 'Active'; break } '^NoBenefit$' { 'No benefit'; break } default { [string]$plan.State } }
+                                if (-not $plan.Active -and $plan.Expiry -and $plan.Expiry -le [datetime]::UtcNow -and $state -in @('Active', '')) { $state = 'Expired' }
+                                $live = { param($Text) if ($plan.Active) { $Text } else { '-' } }
+                                , @(
+                                    $plan.Name; (& $termText $plan.Term); $plan.Billing; $plan.AppliesTo
+                                    (& $perHour $plan.HourlyCommitment $plan.Currency)
+                                    (& $live (& $percent $plan.Utilization1Day)); (& $live (& $percent $plan.Utilization7Day)); (& $live (& $percent $plan.Utilization30Day))
+                                    (& $live (Format-BudgetAmount -Value $plan.UnusedCost30Day -Currency $plan.Currency))
+                                    $(if ($savingsMeasured) { if ($null -ne $plan.MeasuredSavings) { Format-BudgetAmount -Value $plan.MeasuredSavings -Currency $data.Savings.Currency } else { '-' } })
+                                    $(if ($plan.Expiry) { $plan.Expiry.ToString('yyyy-MM-dd') } else { 'Unavailable' })
+                                    $(if ($plan.Renew) { 'Yes' } else { 'No' }); $state
+                                )
+                            })
+                        if ($planCells.Count -gt 0) {
+                            # Without measured savings the rows have no savings cell, so the column is left out.
+                            $planHeaders = @('Plan', 'Term', 'Billing', 'Applies to', 'Hourly commitment', 'Used, 1 day', 'Used, 7 days', 'Used, 30 days', 'Unused, 30 days')
+                            $planNumeric = @(4, 5, 6, 7, 8)
+                            if ($savingsMeasured) {
+                                $planHeaders += "Measured savings$(if ($savingsPeriod.Count -eq 1) { ", $($savingsPeriod[0])" })"
+                                $planNumeric += 9
+                            }
+                            & $appendTable 'table-savings-plans' 'Savings plans' ($planHeaders + @('Expires', 'Renews', 'State')) $planCells $planNumeric
+                        }
+                        $scopeKey = { param($Rec) if ($Rec.SubscriptionId) { 'subscription:' + ([string]$Rec.SubscriptionId).ToLowerInvariant() } else { 'shared:' + ([string]$Rec.Scope).ToLowerInvariant() } }
+                        $recRows = @($data.Recommendations | Where-Object { $_ })
+                        $recCells = @(foreach ($rec in $recRows) {
+                                , @(
+                                    $rec.Scope; (& $termText $rec.Term)
+                                    $(if ($rec.Best) { 'Best for this scope' } else { 'Alternative' })
+                                    (& $perHour $rec.HourlyCommitment $rec.Currency)
+                                    (Format-BudgetAmount -Value $rec.AnnualSavings -Currency $rec.Currency)
+                                    (& $percent $rec.SavingsPercent); (& $percent $rec.CoveragePercent); (& $percent $rec.ExpectedUtilization)
+                                    (Format-BudgetAmount -Value $rec.OnDemandCostInLookBack -Currency $rec.Currency)
+                                )
+                            })
+                        if ($recCells.Count -gt 0) {
+                            & $appendTable 'table-savings-plan-recommendations' 'Purchase recommendations' @('Scope', 'Term', 'Option', 'Hourly commitment', 'Annual savings', 'Savings', 'Coverage', 'Expected utilization', 'Eligible cost, 30 days') $recCells @(3, 4, 5, 6, 7, 8)
+                            [void]$htmlSb.Append('<p class="table-note">From the Cost Management benefit recommendations API with a 30-day lookback. The options for a scope are alternatives: only the one marked best, with the highest annual savings, counts toward totals. Annual savings scale the lookback savings to 8,760 hours. Savings plan recommendations account for the reservations you already have, but not for reservations you plan to buy.</p>')
+                            $repeats = @($recRows | Group-Object { "$(& $scopeKey $_)|$($_.Term)" } | Where-Object Count -GT 1 | ForEach-Object { "$($_.Group[0].Scope) ($(& $termText $_.Group[0].Term))" })
+                            if ($repeats.Count -gt 0) {
+                                [void]$htmlSb.Append("<p class=`"table-note`">Azure returned more than one option for the same term in $(& $encode ($repeats -join '; ')). The API documentation doesn't explain why. Only the best one counts toward totals.</p>")
+                            }
+                        }
+                        $dailyCells = @(foreach ($day in @($data.DailyUtilization | Where-Object { $_ })) {
+                                , @($day.Plan; $day.Date; (& $percent $day.AvgUtilization); (& $percent $day.MinUtilization); (& $percent $day.MaxUtilization); (Format-BudgetAmount -Value $day.UnusedCost -Currency $day.Currency))
+                            })
+                        if ($dailyCells.Count -gt 0) {
+                            & $appendTable 'table-savings-plan-daily' 'Daily utilization, last 30 days' @('Plan', 'Date', 'Average used', 'Lowest hour', 'Highest hour', 'Unused cost') $dailyCells @(2, 3, 4, 5)
+                        }
                     }
                     'Get-BudgetStatus' {
                         $htmlCoverage = if ($data.CoverageIncomplete) {
@@ -4556,7 +4928,9 @@ h2[id] { scroll-margin-top: 85px; }
                         $htmlCols = @('Alert', 'Type', 'Status', 'Subscription')
                     }
                     'Get-OptimizationAdvice' {
-                        [void]$notesSb.Append("<p>Est. annual savings: $([System.Net.WebUtility]::HtmlEncode((Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency))) &nbsp;|&nbsp; $($data.TotalCount) recommendations</p>")
+                        $freeText = Format-BudgetAmount -Value $data.EstimatedAnnualSavings -Currency $data.Currency
+                        $freeHtml = if ($freeText -ne 'Unavailable') { 'Could free about <span class="money">' + [System.Net.WebUtility]::HtmlEncode($freeText) + '</span> a year, by Advisor''s estimate' } else { 'Advisor''s annual estimate is unavailable' }
+                        [void]$notesSb.Append("<p>$freeHtml &nbsp;|&nbsp; $($data.TotalCount) recommendations</p>")
                         if ($data.CostIssue) { $tableNote = [string]$data.CostIssue }
                         $htmlRows = $data.Recommendations | Sort-Object { if ($_.AnnualSavings) { [double]$_.AnnualSavings } else { 0 } } -Descending | Select-Object -First 25 | ForEach-Object {
                             [PSCustomObject]@{ Category = $_.Category; Impact = $_.Impact; Resource = $_.ResourceName; Problem = ($_.Problem -replace '(.{80}).+', '$1...'); Savings = "$(Format-BudgetAmount -Value $_.AnnualSavings -Currency $_.Currency)/yr" }
@@ -4590,26 +4964,43 @@ h2[id] { scroll-margin-top: 85px; }
                         $htmlCols = @('Account', 'Agreement', 'Type', 'Country', 'Status')
                     }
                     'Get-BudgetHistory' {
+                        # Each month's actual spend is compared with the month before for the same budget.
+                        $previousByBudget = @{}
                         $htmlRows = @($data) | Where-Object { $_ } | ForEach-Object {
+                            $budgetKey = "$($_.Subscription)|$($_.BudgetName)"
+                            $before = $previousByBudget[$budgetKey]
+                            $changeHtml = ''
+                            if ($before -and $null -ne $_.ActualSpend -and $null -ne $before.ActualSpend -and $before.MonthSort -and $_.MonthSort -and
+                                [datetime]::ParseExact([string]$before.MonthSort, 'yyyy-MM', [cultureinfo]::InvariantCulture).AddMonths(1).ToString('yyyy-MM', [cultureinfo]::InvariantCulture) -eq [string]$_.MonthSort) {
+                                $budgetChange = Get-FinOpsChange -Current $_.ActualSpend -Previous $before.ActualSpend
+                                if ($budgetChange) { $changeHtml = ConvertTo-FinOpsTrendHtml -Change $budgetChange -Comparison "from $($before.Month)" }
+                            }
+                            $previousByBudget[$budgetKey] = $_
                             [PSCustomObject]@{
                                 Subscription = $_.Subscription
                                 Budget       = $_.BudgetName
                                 Month        = $_.Month
                                 Budgeted     = Format-BudgetAmount -Value $_.BudgetAmount -Currency $_.Currency
                                 Actual       = Format-BudgetAmount -Value $_.ActualSpend -Currency $_.Currency
+                                Change       = ''
                                 PctUsed      = if ($null -ne $_.PctUsed) { "$($_.PctUsed)%" } else { 'Unavailable' }
                                 Status       = $_.Status
                                 Note         = $_.Note
+                                _changeHtml  = $changeHtml
+                                # Matches the Budget Status table: over is red, near the limit is yellow, under is green.
+                                _statusClass = switch ($_.Status) { 'Over' { 'severity-red' } 'Near Limit' { 'severity-yellow' } 'Under' { 'severity-green' } default { '' } }
                             }
                         }
-                        $htmlCols = @('Subscription', 'Budget', 'Month', 'Budgeted', 'Actual', 'PctUsed', 'Status', 'Note')
+                        $htmlCols = @('Subscription', 'Budget', 'Month', 'Budgeted', 'Actual', 'Change', 'PctUsed', 'Status', 'Note')
                     }
                     'Get-CarbonMetrics' {
                         $cLatest = [System.Net.WebUtility]::HtmlEncode([string]$data.LatestMonth)
                         $cUnit = [System.Net.WebUtility]::HtmlEncode([string]$data.Unit)
                         $emissions = if ($null -ne $data.TotalEmissionsKg) { "$($data.TotalEmissionsKg) $cUnit" } else { 'Unavailable' }
-                        $changeLabel = if ($null -ne $data.ChangeRatio) { "$($data.ChangeRatio)%" } else { 'Unavailable' }
-                        [void]$notesSb.Append("<p>Latest month ($cLatest): $emissions &nbsp;|&nbsp; month over month $changeLabel</p>")
+                        # Lower emissions are better, so this chip is colored.
+                        $carbonChange = Get-FinOpsChange -Current $data.TotalEmissionsKg -Previous $data.PreviousMonthKg
+                        $changeHtml = if ($carbonChange) { ConvertTo-FinOpsTrendHtml -Change $carbonChange -Comparison 'from the month before' -Better Lower } else { 'Unavailable' }
+                        [void]$notesSb.Append("<p>Latest month ($cLatest): $emissions &nbsp;|&nbsp; Change from the month before: $changeHtml</p>")
                         if ($data.Note) { $tableNote = [string]$data.Note }
                         $htmlRows = $data.BySubscription | Where-Object { $_ } | ForEach-Object {
                             [PSCustomObject]@{ Subscription = $_.Subscription; Emissions = "$($_.EmissionsKg) kg" }
@@ -4640,11 +5031,53 @@ h2[id] { scroll-margin-top: 85px; }
                         if ($data.Note) { $tableNote = [string]$data.Note }
                     }
                     'Get-LegacyResources' {
-                        [void]$notesSb.Append("<p>$($data.TotalCount) legacy or retiring resources found</p>")
-                        $htmlRows = $data.LegacyResources | Where-Object { $_ } | ForEach-Object {
-                            [PSCustomObject]@{ Category = $_.Category; Resource = $_.ResourceName; Detail = $_.Detail; Impact = $_.Impact }
+                        $encode = { param($Text) [System.Net.WebUtility]::HtmlEncode([string]$Text) }
+                        $invariant = [cultureinfo]::InvariantCulture
+                        $shortDate = { param([string]$Iso) [datetime]::ParseExact($Iso, 'yyyy-MM-dd', $invariant).ToString('MMM d, yyyy', $invariant) }
+                        $legacyRows = @($data.LegacyResources | Where-Object { $_ })
+                        $nextRetiring = @($legacyRows | Where-Object { $_.Status -eq 'Retiring' -and $_.RetirementDate } | Sort-Object RetirementDate | Select-Object -First 1)
+                        $card = { param([string]$Label, [string]$Value, [string]$Note) "<div class=`"summary-card`"><div class=`"label`">$(& $encode $Label)</div><div class=`"value`">$(& $encode $Value)</div><div class=`"card-note`">$(& $encode $Note)</div></div>" }
+                        [void]$htmlSb.Append('<div class="summary-grid">')
+                        [void]$htmlSb.Append((& $card 'Retired' ([string][int]$data.RetiredCount) 'Unsupported, no SLA'))
+                        [void]$htmlSb.Append((& $card 'Retiring' ([string][int]$data.RetiringCount) $(if ($nextRetiring.Count -gt 0) { "Next on $(& $shortDate $nextRetiring[0].RetirementDate)" } else { 'No retirement pending' })))
+                        if ($data.MonthlyListPriceIncrease -gt 0) { [void]$htmlSb.Append((& $card 'Moves that need more' ([string]::Format($invariant, 'USD {0:N0}', [double]$data.MonthlyListPriceIncrease)) 'A month, at list price')) }
+                        if ($data.MonthlyListPriceDecrease -gt 0) { [void]$htmlSb.Append((& $card 'Moves that free money' ([string]::Format($invariant, 'USD {0:N0}', [double]$data.MonthlyListPriceDecrease)) 'A month, at list price')) }
+                        if ($data.NotRetiringCount -gt 0) { [void]$htmlSb.Append((& $card 'Not retiring' ([string][int]$data.NotRetiringCount) $(if ($data.NotRetiringCount -eq 1) { 'Standard HDD data disk' } else { 'Standard HDD data disks' }))) }
+                        [void]$htmlSb.Append('</div>')
+                        if ($data.PriceBasis) { [void]$notesSb.Append("<p class=`"story-note`">$(& $encode $data.PriceBasis)</p>") }
+                        if ($data.CostIssue) { [void]$notesSb.Append("<p class=`"guidance yellow`">$(& $encode $data.CostIssue)</p>") }
+                        if ($legacyRows.Count -gt 0) {
+                            [void]$htmlSb.Append((ConvertTo-ReportTableControlHtml -TableId 'table-legacy-resources' -Title 'retired and retiring resources' -RowCount $legacyRows.Count))
+                            [void]$htmlSb.Append('<div class="table-scroll"><table class="report-table table-legacy" id="table-legacy-resources"><colgroup><col><col><col><col><col></colgroup><thead><tr><th scope="col">Resource</th><th scope="col">Retirement</th><th scope="col">Why it matters</th><th scope="col">Recommendation</th><th scope="col">Cost impact</th></tr></thead><tbody>')
+                            foreach ($item in $legacyRows) {
+                                $statusClass = if ($item.Status -eq 'Not retiring') { 'not-retiring' } else { "urgency-$(([string]$item.Impact).ToLowerInvariant())" }
+                                $statusWord = switch ($item.Status) { 'Retired' { 'Retired' } 'Retiring' { 'Retires' } default { 'Not retiring' } }
+                                $dateHtml = if ($item.RetirementDate) { "<span class=`"legacy-sub`">$(& $encode (& $shortDate $item.RetirementDate))</span>" } else { '' }
+                                # Evidence links come from the scan's catalog; anything else isn't linked.
+                                $evidence = if ([string]$item.EvidenceUrl -match '^https://learn\.microsoft\.com/') { "<br><a class=`"legacy-evidence`" href=`"$(& $encode $item.EvidenceUrl)`">$(& $encode $item.EvidenceTitle) on Microsoft Learn</a>" } else { '' }
+                                $change = $item.MonthlyListPriceChange
+                                $deltaClass = $null; $deltaText = $null
+                                if ($null -ne $change) {
+                                    $amount = [string]::Format($invariant, 'USD {0:N2}', [math]::Abs([double]$change))
+                                    $deltaClass, $deltaText = if (-not $item.ChargesNow) { 'even', 'No charge now' }
+                                    elseif ([math]::Abs([double]$change) -lt 0.005) { 'even', 'Same list price' }
+                                    elseif ([double]$change -gt 0) { 'needs', "Needs $amount a month more" }
+                                    else { 'frees', "Frees $amount a month" }
+                                    # HDD data disks aren't retiring, so their change applies only if someone converts them.
+                                    if ($item.Status -eq 'Not retiring' -and $item.ChargesNow) { $deltaText = 'If converted, ' + $deltaText.Substring(0, 1).ToLowerInvariant() + $deltaText.Substring(1) }
+                                }
+                                $deltaHtml = if ($deltaText) { "<span class=`"cost-delta $deltaClass`">$(& $encode $deltaText)</span>" } else { '' }
+                                [void]$htmlSb.Append('<tr>')
+                                [void]$htmlSb.Append("<td><span class=`"legacy-name`">$(& $encode $item.ResourceName)</span><span class=`"legacy-sub`">$(& $encode $item.Category): $(& $encode $item.Detail)</span><span class=`"legacy-sub`">$(& $encode $item.ResourceGroup)</span></td>")
+                                [void]$htmlSb.Append("<td><span class=`"legacy-status $statusClass`">$statusWord</span>$dateHtml</td>")
+                                [void]$htmlSb.Append("<td>$(& $encode $item.WhyItMatters)</td>")
+                                [void]$htmlSb.Append("<td>$(& $encode $item.Recommendation)$evidence</td>")
+                                [void]$htmlSb.Append("<td>$deltaHtml$(& $encode $item.CostImpact)</td>")
+                                [void]$htmlSb.Append('</tr>')
+                            }
+                            [void]$htmlSb.Append('</tbody></table></div>')
+                            [void]$htmlSb.Append('<p class="table-note">Most urgent first: retired, then by retirement date. Each recommendation links to the Microsoft Learn page behind its date and guidance.</p>')
                         }
-                        $htmlCols = @('Category', 'Resource', 'Detail', 'Impact')
                     }
                     'Get-AIWorkloadMetrics' {
                         if ($data.HasData) {
@@ -4733,6 +5166,7 @@ h2[id] { scroll-margin-top: 85px; }
                             # Colorize money values and risk/severity
                             if ($enc -match '^\$') { $enc = "<span class=`"money`">$enc</span>" }
                             if ($c -eq 'Risk' -and $r.PSObject.Properties['_riskClass']) { $enc = "<span class=`"$($r._riskClass)`">$enc</span>" }
+                            if ($c -eq 'Status' -and $r.PSObject.Properties['_statusClass'] -and $r._statusClass) { $enc = "<span class=`"$($r._statusClass)`">$enc</span>" }
                             if ($c -eq 'Impact') {
                                 $impClass = switch ($val) { 'High' { 'severity-red' } 'Medium' { 'severity-yellow' } default { 'severity-green' } }
                                 $enc = "<span class=`"$impClass`">$enc</span>"
@@ -4775,6 +5209,7 @@ h2[id] { scroll-margin-top: 85px; }
                                 }
                                 [void]$htmlSb.Append('</div></details>')
                             }
+                            elseif ($c -eq 'Change' -and $r.PSObject.Properties['_changeHtml']) { [void]$htmlSb.Append([string]$r._changeHtml) }
                             else { [void]$htmlSb.Append($enc) }
                             [void]$htmlSb.Append('</td>')
                         }
@@ -5131,6 +5566,20 @@ h2[id] { scroll-margin-top: 85px; }
                 if ($kpiReferenceIssue) { $kpiReferenceIssue }
                 ""
             )
+            if ($spendLine) { $summaryLines += $spendLine; $summaryLines += '' }
+            if ($whereToStart.Count -gt 0) {
+                $summaryLines += 'Where to start (estimates can overlap; don''t add them together)'
+                foreach ($item in $whereToStart) {
+                    $summaryLines += "$($item.Rank). $($item.Title)$(if ($item.AmountText) { " ($($item.AmountText))" })"
+                    $summaryLines += "   $($item.NextStep)"
+                }
+                $summaryLines += ''
+            }
+            if ($accessGaps.Count -gt 0) {
+                $summaryLines += 'Access limited some scans'
+                foreach ($gap in $accessGaps) { $summaryLines += "$($gap.Role): $(@($gap.Scans) -join ', ')" }
+                $summaryLines += ''
+            }
             foreach ($mod in ($Modules | Where-Object { $_.Selected })) {
                 $count = if ($Results[$mod.Fn]) { @($Results[$mod.Fn]).Count } else { 0 }
                 $errorKey = "_error_$($mod.Fn)"
@@ -5158,14 +5607,74 @@ h2[id] { scroll-margin-top: 85px; }
             }
             Write-FinOpsReportFile -Directory $exportDir -Name 'ScanSummary.txt' -Lines $summaryLines -ErrorAction Stop
 
-            Write-FinOpsConsole ""
-            Write-FinOpsConsole "  Exported to: $exportDir" -ForegroundColor Green
             $csvCount = @(Get-ChildItem -LiteralPath $exportDir -Filter '*.csv').Count
-            Write-FinOpsConsole "  Files: $csvCount CSVs + FinOpsReport.html + ScanSummary.txt" -ForegroundColor DarkGray
+            $csvText = if ($csvCount -eq 1) { '1 CSV' } else { "$csvCount CSVs" }
+            if (-not $Compact) {
+                Write-FinOpsConsole ""
+                Write-FinOpsConsole "  Exported to: $exportDir" -ForegroundColor Green
+                Write-FinOpsConsole "  Files: $csvText + FinOpsReport.html + ScanSummary.txt" -ForegroundColor DarkGray
+            }
+            $reportWritten = $true
         }
         catch {
             $partialLocation = if ($exportDir) { " Incomplete reports may remain in '$exportDir'." } else { '' }
             Write-Error -Message "Automatic report saving failed: $($_.Exception.Message). Results remain in `$FinOpsResults.$partialLocation" -ErrorId 'FinOpsReportExportFailed' -Category WriteError
+        }
+
+        if ($Compact) {
+            # Clickable in Windows Terminal and the VS Code terminal; a plain path anywhere else.
+            function Write-FinOpsLink {
+                param([string]$Label, [string]$Path)
+                $full = [System.IO.Path]::GetFullPath($Path)
+                $linkable = -not $Accessible -and -not [Console]::IsOutputRedirected -and ($env:WT_SESSION -or $env:TERM_PROGRAM -eq 'vscode') -and
+                $PSStyle -and $PSStyle.OutputRendering -ne 'PlainText' -and $PSStyle.PSObject.Methods['FormatHyperlink'] -and $full -notmatch '[\p{Cc}\p{Cf}]'
+                if (-not $linkable) { Write-FinOpsConsole "  ${Label}: $full" -ForegroundColor Green; return }
+                Write-FinOpsConsole "  ${Label}: " -ForegroundColor Green -NoNewline
+                Write-Host $PSStyle.FormatHyperlink($full, [uri]::new($full).AbsoluteUri) -ForegroundColor Green
+            }
+
+            Write-FinOpsConsole ""
+            Write-FinOpsConsole "  Scan results" -ForegroundColor Cyan
+            $statusByFn = @{}
+            foreach ($evidence in @($scanEvidence)) { if ($evidence) { $statusByFn[[string]$evidence.Function] = [string]$evidence.Status } }
+            foreach ($mod in @($Modules | Where-Object { $_.Selected })) {
+                $state = if ($statusByFn.ContainsKey($mod.Fn)) { $statusByFn[$mod.Fn] }
+                elseif ($Results.ContainsKey("_error_$($mod.Fn)")) { 'Failed' }
+                elseif ($Results[$mod.Fn] -and @($Results[$mod.Fn]).Count -gt 0) { 'Data returned' }
+                else { 'No data' }
+                $icon, $color = switch ($state) { 'Failed' { '!', 'Red' } 'Limited data' { '~', 'Yellow' } 'No data' { '-', 'DarkGray' } default { '*', 'Green' } }
+                $extra = @($mod.Source; $(if ($Results.ContainsKey("_duration_$($mod.Fn)")) { Format-ScanDuration -Seconds $Results["_duration_$($mod.Fn)"] })) | Where-Object { $_ }
+                Write-FinOpsConsole "  $icon $($mod.Name.PadRight(30)) $($state.PadRight(14)) $($extra -join ', ')" -ForegroundColor $color
+            }
+            if ($Results.ContainsKey('_duration_total')) { Write-FinOpsConsole "  Total run time: $(Format-ScanDuration -Seconds $Results['_duration_total'])" -ForegroundColor DarkGray }
+            if (@($scanEvidence | Where-Object { $_ -and $_.Status -ne 'Data returned' }).Count -gt 0) {
+                Write-FinOpsConsole '  The report''s Scan status table explains each gap.' -ForegroundColor DarkGray
+            }
+            if ($spendLine) {
+                Write-FinOpsConsole ""
+                Write-FinOpsConsole "  $spendLine" -ForegroundColor White
+            }
+
+            if ($whereToStart.Count -gt 0) {
+                Write-FinOpsConsole ""
+                Write-FinOpsConsole "  Where to start" -ForegroundColor Cyan
+                foreach ($item in $whereToStart) {
+                    Write-FinOpsConsole "  $($item.Rank). $($item.Title)$(if ($item.AmountText) { " ($($item.AmountText))" })" -ForegroundColor White
+                    Write-FinOpsConsole "     $($item.NextStep)" -ForegroundColor DarkGray
+                }
+                Write-FinOpsConsole '     Estimates can overlap, so don''t add them together.' -ForegroundColor DarkGray
+            }
+            if ($accessGaps.Count -gt 0) {
+                Write-FinOpsConsole ""
+                Write-FinOpsConsole "  Access limited some scans" -ForegroundColor Yellow
+                foreach ($gap in $accessGaps) { Write-FinOpsConsole "  - $($gap.Role): $(@($gap.Scans) -join ', ')" -ForegroundColor Yellow }
+            }
+            if ($reportWritten) {
+                Write-FinOpsConsole ""
+                Write-FinOpsLink -Label 'Report' -Path (Join-Path $exportDir 'FinOpsReport.html')
+                Write-FinOpsLink -Label 'Folder' -Path $exportDir
+                Write-FinOpsConsole "  Files: $csvText + FinOpsReport.html + ScanSummary.txt" -ForegroundColor DarkGray
+            }
         }
 
         # Interactive drill-down
@@ -5211,7 +5720,7 @@ h2[id] { scroll-margin-top: 85px; }
 
     # If "Resource Graph only", disable cost modules
     $costModuleFns = @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag', 'Get-CostTrend',
-        'Get-SavingsRealized', 'Get-CommitmentUtilization', 'Get-ReservationAdvice',
+        'Get-SavingsRealized', 'Get-SavingsPlanReview', 'Get-CommitmentUtilization', 'Get-ReservationAdvice',
         'Get-BudgetStatus', 'Get-BudgetHistory', 'Get-AnomalyAlerts', 'Get-BillingStructure', 'Get-ContractInfo',
         'Get-UnitEconomics', 'Get-AIWorkloadMetrics', 'Get-MaccCommitment',
         'Get-VmCostBreakdown', 'Get-SharedCostAllocation', 'Get-UsageProportionalAllocation')
@@ -5317,7 +5826,7 @@ h2[id] { scroll-margin-top: 85px; }
         'GraphOnly' { 'Resource Graph only (no cost data)' }
         default { [string]$sourceChoice.Source }
     }
-    $null = Show-ResultsSummary -Results $results -Modules $finalModules -ExportPath $OutputPath -Subscriptions $subs -DataSourceLabel $effectiveSource
+    $null = Show-ResultsSummary -Results $results -Modules $finalModules -ExportPath $OutputPath -Subscriptions $subs -DataSourceLabel $effectiveSource -Compact
 
     Write-FinOpsConsole "  Done. Results available in `$FinOpsResults" -ForegroundColor Green
     Write-FinOpsConsole ""

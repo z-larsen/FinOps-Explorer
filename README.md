@@ -24,8 +24,58 @@ replace their ingestion pipelines or monitor the environment between runs.
 
 ## What's new
 
-Updated December 3, 2026.
+Updated December 4, 2026.
 
+- **Legacy Resources shows what each move involves.** Each retired or
+  retiring resource now lists its retirement date, why the date matters, what
+  to move it to, a link to the Microsoft Learn page behind the date, and the
+  change in monthly list price. The scan covers the VM size series with
+  announced retirements, unmanaged disks, Standard HDD OS disks of any size,
+  Basic public IPs, Basic Load Balancer, and Application Gateway v1. Prices
+  come from the public Azure Retail Prices API, which doesn't need a sign-in.
+  They're USD list prices, so they leave out negotiated discounts,
+  reservations, and savings plans.
+- **Month-over-month arrows.** Observed spend, Cost Trend, and Budget History
+  show each full month's change from the month before as an arrow and a
+  percentage. Spend arrows stay gray, because a rise can be planned
+  investment, such as a new workload. Carbon emissions use green for a
+  decrease and red for an increase. The terminal summary and `ScanSummary.txt`
+  include the last full month's spend and its change.
+- **Where to start.** The report's **FinOps story** now opens with up to five
+  next steps. Steps that could free money for other priorities come first,
+  ranked by the monthly amount: commitments, Advisor recommendations, orphaned
+  resources, unused commitment on underused savings plans, and Azure Hybrid
+  Benefit. Steps that need added spend, such as moving off retired or retiring
+  SKUs, come next, then items without an amount, such as idle VMs or budgets
+  that are over. Each one links to the scan with the detail. Estimates can
+  overlap, so the list never adds them up. `ScanSummary.txt` and the end of the
+  run show the same list.
+- **A short terminal summary.** A large tenant could print tens of thousands of
+  rows when a run finished; Reservation Advice alone scrolled for about three
+  minutes. Now the terminal shows each scan's status, source, and run time,
+  then **Where to start**, the roles that would fill any access gaps, and
+  **Report** and **Folder** links. Windows Terminal and the Visual Studio Code
+  terminal make the links clickable. Every table is still in the report, the
+  CSV files, and `$FinOpsResults`.
+- **New Savings Plans scan.** It reviews savings plans on its own: each plan's
+  hourly commitment, 1-, 7-, and 30-day utilization, expiry, and renewal; the
+  unused dollars from 30 days of daily utilization; measured savings when a
+  FinOps hub is the source; how much compute spend commitments cover; and
+  1-year and 3-year purchase recommendations for each subscription with
+  compute. Plans need the Savings plan reader role at tenant scope; without it,
+  the report names the role to ask for and still shows unused commitment from
+  cost data. For about 100 subscriptions with a hub, it takes a minute or two.
+- **Savings Realized measures unused commitment.** Unused reservation and
+  savings plan charges appear only in amortized cost, and the scan used to read
+  actual cost, so it always found none. It now reads them from amortized cost,
+  and compute coverage counts only compute services.
+- **Fixes from a large hub scan.** Resource costs from a Kusto hub now show
+  their cost period instead of "Not recorded." A hub month that has ended shows
+  its forecast as **Not needed**, because hubs hold actual cost only. EA
+  reservation recommendations that come back without a currency use the
+  subscription's billing currency from Cost Data instead of "Unknown currency."
+  Cost per GB stored no longer stops at 500 storage accounts; Explorer reads up
+  to 50 accounts in one Azure Monitor request.
 - **Faster Reservation Advice.** The scan used to ask the Consumption API
   about all 15 reservation types in every subscription, one request at a time.
   For 100 subscriptions, that's 1,500 requests. Now it skips subscriptions
@@ -90,7 +140,7 @@ Updated December 3, 2026.
   type the name of the one that holds your exports instead of scanning them
   all. Explorer still reads export definitions first.
 - **Live API scans with exports.** When you choose a CSV export, the 15 scans it
-  supports are selected by default. The other 11, such as budgets and
+  supports are selected by default. The other 12, such as budgets and
   commitments, are marked **live API** in the menu; select them to gather that
   context live. The report labels each one.
 - **No more guessed export types.** An export found only in storage whose
@@ -527,12 +577,15 @@ with the HTML report, per-scan CSVs, and the text summary. That data is syntheti
 
 Finish every source-specific walkthrough with these checks:
 
-1. Find **Exported to:** in the terminal after report generation succeeds.
-  Open that run's folder. It contains `FinOpsReport.html`, one CSV per selected
-  scan, and `ScanSummary.txt`. Failed or empty scans include a CSV status record.
+1. When the run finishes, read **Where to start** in the terminal, then open the
+  **Report** or **Folder** link. In Windows Terminal and the Visual Studio Code
+  terminal, Ctrl+click opens it. The run's folder contains `FinOpsReport.html`,
+  one CSV per selected scan, and `ScanSummary.txt`. Failed or empty scans
+  include a CSV status record.
 2. Open **FinOps story** in the HTML report. Verify the tenant, selected scope,
   primary cost source, and observed cost period. A Hub can contain more
   subscriptions than you selected; don't present this run as a whole-Hub audit.
+  **Where to start** links each next step to the scan with the detail.
 3. Read **Scan status** before interpreting the largest costs or savings
   estimates. **Data returned** doesn't mean every field is available or that
   the environment is optimized. **Limited data**, **No data**, and **Failed**
@@ -793,6 +846,21 @@ mocked Azure responses. Breaking each change on purpose made a test fail,
 PSScriptAnalyzer found nothing, and the hub orphan-cost query matched a local
 Kusto hub. Those tests aren't part of this snapshot, and none of these checks
 establish live Azure behavior.
+
+The Savings Plans scan has a synthetic check that needs no Azure access:
+
+```powershell
+.\scripts\New-SyntheticSavingsPlanReport.ps1 -Open
+```
+
+It runs the scan against made-up plans, recommendations, and FOCUS costs for
+five subscriptions, in four access cases: Savings plan reader, billing reader,
+and a FinOps hub; no hub; no plan access; and a billing reader only. It writes
+each case's report and checks every amount against values worked out by hand
+in the script, and it exits with code 1 if a check fails. Add
+`-KustoUri http://localhost:8082` to run the hub query on a local Kusto
+emulator as well. The costs travel inside the query, so nothing is written to
+the emulator. Passing these checks doesn't establish live Azure behavior.
 
 ### Keep the runtime in parity
 

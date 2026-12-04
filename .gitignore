@@ -37,6 +37,7 @@
 !/Private/FinOpsExplorer/modules/helpers/
 !/Private/FinOpsExplorer/modules/helpers/*.ps1
 !/scripts/Invoke-ForecastTests.ps1
+!/scripts/New-SyntheticSavingsPlanReport.ps1
 !/docs/*.md
 !/samples/forecast/
 !/samples/forecast/*.json

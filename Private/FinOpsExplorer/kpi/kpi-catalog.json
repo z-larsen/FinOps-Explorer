@@ -21,7 +21,7 @@
       "id": "Optimize",
       "name": "Optimize usage and cost",
       "summary": "Designing and optimizing solutions for efficiency to ensure you get the most out of your cloud investments.",
-      "detail": "Rate optimization lowers the price paid for resources already in use, through commitment discounts and licensing benefits. Usage optimization reduces what is consumed, by removing waste and rightsizing what remains.",
+      "detail": "Rate optimization lowers the price paid for resources already in use, through commitment discounts and licensing benefits. Usage optimization matches what is consumed to what workloads need, through cleanup and rightsizing. Money freed either way can fund other work.",
       "capabilities": "Architecting for the cloud, Usage optimization, Rate optimization, Licensing and SaaS, Cloud sustainability"
     },
     {
@@ -164,11 +164,11 @@
       "sourceTool": "scan_savings_realized",
       "compute": true,
       "unit": "%",
-      "calculation": "100 x CommittedAmortized / (CommittedAmortized + OnDemandAmortized), as returned by the savings scan.",
-      "requiredInputs": ["Eligible amortized usage charges by pricing model", "One billing currency", "Captured cost period"],
+      "calculation": "100 x ComputeCommittedAmortized / (ComputeCommittedAmortized + ComputeOnDemandAmortized), from amortized usage in compute meter categories (Virtual Machines, App Service, Container Instances, Container Apps, Functions, Spring Apps, Dedicated Host), as returned by the savings scan.",
+      "requiredInputs": ["Amortized compute usage charges by pricing model", "One billing currency", "Captured cost period"],
       "interpretation": "Set coverage targets around predictable demand and acceptable commitment risk. Higher coverage is not automatically better for variable demand.",
-      "limitations": "Excludes Spot, purchases, refunds, and unused commitment charges from the eligible basis. This is not commitment utilization or a savings percentage.",
-      "plainLanguage": "How much of your eligible spend rides on a discounted commitment (reservation or savings plan) versus full on-demand. Computed from amortized cost by pricing model, excluding Spot from the eligible base.",
+      "limitations": "Excludes Spot, non-compute services, purchases, refunds, and unused commitment charges from the eligible basis. Meter categories approximate eligibility: some compute meters can't be covered. This is not commitment utilization or a savings percentage.",
+      "plainLanguage": "How much of your compute spend rides on a discounted commitment (reservation or savings plan) versus full on-demand. Computed from amortized compute cost by pricing model, excluding Spot.",
       "exploreHint": "Raise coverage by buying reservations or savings plans for steady-state workloads."
     },
     {

@@ -121,21 +121,27 @@ Inventory scans that request all Resource Graph pages fail when a page is unread
 
 ### 5. Results
 
-Results display inline with formatted tables, severity-colored guidance, and permission diagnostics.
+When a run finishes, the terminal shows a short summary instead of every table:
 
-**Guidance system** — After each scan result, contextual FinOps guidance appears with severity-based coloring:
+- Each scan's status (**Data returned**, **Limited data**, **No data**, or **Failed**), where it read its data, and how long it took.
+- The last full month's spend and its change from the month before, when Cost Trend ran.
+- **Where to start**: up to five next steps. Steps that could free money for other priorities come first, ranked by the monthly amount when the amounts share a currency. Steps that need added spend, such as moving off retired or retiring SKUs, come next, followed by flagged items without an amount, such as idle VMs or budgets that are over. Estimates can overlap, so the list never adds them together.
+- The roles that would fill the gaps, when access limited a scan.
+- **Report** and **Folder** links. Windows Terminal and the Visual Studio Code terminal make them clickable. Other terminals, and `-Accessible`, show the full path.
 
-| Icon  | Color  | Meaning                            |
-| ----- | ------ | ---------------------------------- |
-| `[!]` | Red    | Critical finding — action required |
-| `[~]` | Yellow | Warning — improvement recommended  |
-| `[+]` | Green  | Healthy — good practices confirmed |
+A large tenant can return tens of thousands of rows, and printing them took minutes without showing anything the report doesn't. The tables, guidance, and permission details are in the HTML report, the CSV files, and `$FinOpsResults`.
 
-Guidance includes FinOps Foundation best practices, actionable next steps, and links to Microsoft Learn documentation.
+**Guidance** — Each scan's section in the report includes FinOps guidance with a severity:
 
-**Dollar colorization** — All dollar amounts in results are highlighted in green for quick scanning. Budget rows are colored by risk severity (red for over budget, yellow for at risk, green for on track).
+| Severity | Meaning                            |
+| -------- | ---------------------------------- |
+| Red      | Critical finding — action required |
+| Yellow   | Warning — improvement recommended  |
+| Green    | Healthy — good practices confirmed |
 
-**Permission diagnostics** — When a scan returns no data, the TUI explains why:
+Guidance includes FinOps Foundation best practices, next steps, and links to Microsoft Learn documentation.
+
+**Permission diagnostics** — When a scan returns no data, the report explains why:
 
 - **Access denied** (403/401) — Shows the exact error, required RBAC role, scope, and API
 - **Request limit or temporary problem** (429, 408, or a 5xx response) — Says it isn't a permission problem and suggests running the scan again. The HTML report gives the same hint, so it doesn't point you to roles that aren't the cause.
@@ -143,7 +149,9 @@ Guidance includes FinOps Foundation best practices, actionable next steps, and l
 
 Each completed run automatically saves one CSV file per selected scan, a `FinOpsReport.html` summary, and a `ScanSummary.txt` text summary on the machine running FinOps Explorer. Failed or empty scans have a CSV status record. There's no export prompt or format picker. The report's **Scan status** table shows how long each scan took, `ScanSummary.txt` ends with the same times listed slowest first, and the run screen names the three slowest scans when the run finishes. Loading a hub or an export happens before the scans that read it, so it's listed as its own entry and isn't counted in their times.
 
-The HTML report opens with the **FinOps story**: selected tenant and subscriptions, observed spend, largest resource costs, scan status, and follow-up actions. Actual costs stay separate by subscription, currency, and reported period. Full-month forecasts are separate estimates, and unavailable amounts aren't treated as zero. Failed scans and evidence gaps link to their detailed results.
+The HTML report opens with the **FinOps story**: selected tenant and subscriptions, **Where to start**, observed spend, largest resource costs, scan status, and follow-up actions. Each **Where to start** item links to the scan with its detail, and the roles that would unblock scans limited by access are listed below it. Actual costs stay separate by subscription, currency, and reported period. Full-month forecasts are separate estimates, and unavailable amounts aren't treated as zero. Failed scans and evidence gaps link to their detailed results.
+
+Estimates are written as money a step could free for other priorities, or as added spend a step needs, such as moving off a retiring SKU. Neither is realized savings. Arrows show each full month's change from the month before in observed spend, **Cost Trend**, and **Budget History**. A month is compared only with the month right before it, in the same currency, and the current partial month isn't compared. Spend arrows stay gray, because a rise can be planned investment, such as a new workload. **Carbon Emissions** colors its arrow green for a decrease and red for an increase. The percentage and a screen reader label also give the direction, so color isn't the only signal.
 
 For more than five subscriptions, the report shows a compact scope count with an expandable list of names and IDs. Result tables have sticky headers, row numbers, local search, sortable columns, and 25-row pages. Filters include text in collapsed details. Column edges support pointer dragging or keyboard arrow keys, and **Expand** opens a larger table view; **Close** or Escape restores its place and state. Tag inventory and policy recommendations retain expandable details. Each scan's summaries, notes, and guidance are grouped in one panel below its heading. The panel scrolls when its content is long, so notes don't lengthen the page. Wide tables scroll within their own frames on small screens. Printing includes all matching rows, not just the current page, and removes the notes panel's height limit. Collapsed details print only their summary line. These display controls don't change scan results or remove data from CSV exports. The HTML is self-contained and makes no external requests for these controls.
 
@@ -165,7 +173,7 @@ The Parquet reader pins its net8.0 dependency versions and SHA-512 archive hashe
 
 CSV files use `RecordType` to distinguish datasets when a scan returns several collections, such as reservations and savings plans. Scalar `Summary.*` columns retain scan diagnostics and estimate assumptions. Nested summary collections appear once as separate record types, such as `Summary.UnderutilizedRIs`, instead of repeating in every row. Nested values within a record are JSON. CSV headers include fields from every exported record type, amounts use a decimal point regardless of your system locale, and dates use ISO 8601. Aggregate and detailed records are separate views, not amounts to add together.
 
-The terminal limits tag inventory to a compact preview. The HTML tag inventory includes every returned tag and value, and wraps long cell text instead of shortening it. CSV exports preserve the underlying value records and their counts.
+The HTML tag inventory includes every returned tag and value, and wraps long cell text instead of shortening it. CSV exports preserve the underlying value records and their counts.
 
 The TUI's results renderer escapes control characters before printing, so resource metadata isn't emitted as terminal escape sequences. Progress and warning messages written directly by scan modules aren't covered by this renderer. The underlying scan data and CSV values aren't rewritten by this display protection.
 
@@ -178,7 +186,8 @@ Each scan requires specific permissions. The TUI identifies the required role wh
 | Optimization           | Orphaned Resources, Idle VMs, Storage Tier Advice, AHB, Legacy Resources | Reader                                                                                                                                    | Subscription                     |
 | Governance             | Tag Inventory, Tag Recommendations, Policy Inventory/Recs                | Reader                                                                                                                                    | Subscription                     |
 | Cost                   | Cost Data, Resource Costs, Cost by Tag, Cost Trend                       | Cost Management Reader                                                                                                                    | Subscription or management group |
-| Commitments            | Reservation Advice, Savings Realized estimates                           | Cost Management Reader, and Reader for Azure Hybrid Benefit inventory                                                                     | Subscription or management group |
+| Commitments            | Reservation Advice, Savings Realized estimates and unused commitment     | Cost Management Reader, and Reader for Azure Hybrid Benefit inventory                                                                     | Subscription or management group |
+| Savings plans          | Savings Plans                                                            | Savings plan reader for plans and utilization, and Cost Management Reader for recommendations and commitment cost. Shared-scope recommendations also need a billing reader role. | Tenant (`/providers/Microsoft.BillingBenefits`), subscription, and billing account or profile |
 | Commitment utilization | Reservation and savings plan usage                                       | Billing access for the agreement, such as EA Enterprise Administrator (read only) or MCA Billing account reader or Billing profile reader | Billing account or profile       |
 | Monitoring             | Budget Status, Anomaly Alerts                                            | Cost Management Reader                                                                                                                    | Subscription                     |
 | Advisor                | Optimization Advice                                                      | Reader                                                                                                                                    | Subscription                     |
@@ -190,7 +199,7 @@ Subscription Reader access alone doesn't grant billing access. See [MCA billing 
 
 ## Available scans
 
-The menu contains 26 scans. Four additional modules support direct investigations: VM cost breakdown, shared cost allocation, usage-proportional allocation, and billing account.
+The menu contains 27 scans. Four additional modules support direct investigations: VM cost breakdown, shared cost allocation, usage-proportional allocation, and billing account.
 
 ### Optimization
 
@@ -200,13 +209,17 @@ The menu contains 26 scans. Four additional modules support direct investigation
 | Idle VMs            | Running VMs with average CPU below 5% and network traffic below 1 MB per day over 14 days. A second threshold flags underutilized VMs. |
 | Storage Tier Advice | Blob storage that could move to cooler tiers                                                                                           |
 | AHB Opportunities   | Windows/SQL VMs not using Azure Hybrid Benefit                                                                                         |
-| Legacy Resources    | Legacy/retiring SKUs (v1 VM families, unmanaged disks, Basic IPs/LBs)                                                                  |
+| Legacy Resources    | Retired and retiring SKUs: VM size series, unmanaged disks, HDD OS disks, Basic IPs and load balancers, Application Gateway v1         |
 
 Orphaned Resources looks up each orphan's actual cost. With a FinOps hub as the cost source, it reads those costs from the hub for the hub's reporting month: one Kusto query, or the storage rows already loaded, instead of one Cost Management query per subscription. From storage rows, it reads only the latest month in the rows, so it doesn't add in an earlier month's charges. If the rows have a charge date it can't read, or the hub can't be read, the scan queries Cost Management instead. Orphans in subscriptions with no hub cost rows show no cost, and `CostIssue` says how many.
 
 Storage tier advice uses 30-day transaction and capacity metrics. Missing or invalid samples leave an account unevaluated, not idle. Recommendations are review candidates, not proof that a tier change will save money; validate retrieval needs, eligibility, and retention charges before acting.
 
 Idle VM checks likewise require CPU and inbound/outbound network samples. Failed or missing measurements leave the VM unevaluated and the utilization KPI unavailable. AHB license estimates use USD retail rates for a 730-hour month; `SavingsCurrency` and `SavingsPeriod` identify the units.
+
+Legacy Resources lists each retired or retiring resource with its retirement date, why the date matters, a recommendation, and a link to the Microsoft Learn page behind the date and guidance. It covers the VM size series in the [retired sizes modernization guide](https://learn.microsoft.com/azure/virtual-machines/sizes/lifecycle/retirement/retired-sizes-modernization-guide) and other announced series retirements, VMs on unmanaged disks, Standard HDD OS disks of any size, Basic public IPs, Basic Load Balancer, and Application Gateway v1. Standard HDD data disks of 128 GiB or more are listed as **Not retiring**, with Microsoft's guidance on where Standard HDD fits. Retired resources and those that retire within a year are high impact; those within two years are medium. For series that can no longer get reservations, the guidance notes that their usage moves to pay-as-you-go rates as current reservations end, unless a savings plan for compute covers it.
+
+The cost impact compares a resource's monthly list price with a replacement's: the same-name v5 size for a v3 VM; for older series, the smallest Dsv5, Esv5, Dlsv5, Bsv2, or Lsv3 size with at least as many vCPUs and as much memory; Standard SSD of the same size for an HDD disk; a Standard static IP; Standard Load Balancer's charge for up to five rules; and Application Gateway v2's fixed cost. Series without a one-to-one replacement, such as Av1 or GPU sizes, show the current price only. Prices come from the public [Azure Retail Prices API](https://learn.microsoft.com/rest/api/cost-management/retail-prices/azure-retail-prices), which doesn't need a sign-in, at 730 hours a month. They're USD list prices, so they leave out negotiated discounts, reservations, and savings plans. Windows VMs use the Windows rate unless Azure Hybrid Benefit is on. The totals cover retired and retiring resources that bill now, so a deallocated VM or a scale set at zero instances isn't counted. If prices can't be read, the cost impact shows **List price unavailable** and the scan reports limited data instead of a zero.
 
 ### Governance
 
@@ -257,6 +270,8 @@ On the API path, **Cost by Tag** keeps results from subscriptions whose full cos
 
 **Unit Economics** retains measured VM, vCPU, memory, and storage capacity when currency evidence is missing or mixed. Combined costs, cost shares, and monetary unit rates remain empty, with `CostAvailable = false` and an explanatory `CostIssue`. A measured zero with known currency remains zero.
 
+Cost per GB stored uses each storage account's Azure Monitor `UsedCapacity` metric. In the Azure public cloud, the scan reads up to 50 accounts in one request, grouped by subscription and region, so a tenant with hundreds of accounts doesn't need hundreds of calls. In sovereign clouds, or when a batch is denied or leaves an account out, those accounts are read one at a time. If any account can't be read, cost per GB stored is unavailable instead of being based on part of the storage.
+
 Advisor and reservation recommendations retain each recommendation's savings currency. Combined estimates remain unavailable when currency is missing or mixed; a dollar symbol is not substituted for an unknown currency. Tag inventory, alerts, and billing inventories expose `CoverageIncomplete`, read errors, and explanatory notes when a required read fails. Incomplete tag inventory doesn't become missing-tag recommendations.
 
 Azure Hybrid Benefit results are configuration candidates, not verified license entitlements. SQL Database candidates include only supported provisioned vCore tiers. DTU databases, serverless databases, and master databases are excluded. Check qualifying licenses and available entitlement with your licensing team before enabling the benefit. The scan does not include SQL Managed Instance.
@@ -279,7 +294,8 @@ Live AI queries share one captured UTC month-to-date window for Azure Monitor us
 | ---------------------- | --------------------------------------------------------------------------------------- |
 | Reservation Advice     | Reservation and savings plan advice from Advisor, plus Consumption reservation purchase options |
 | Commitment Utilization | RI and Savings Plan usage rates                                                         |
-| Savings Realized       | Estimates of commitment and Azure Hybrid Benefit savings, not measured realized savings |
+| Savings Realized       | Estimates of commitment and Azure Hybrid Benefit savings, not measured realized savings, plus measured unused commitment |
+| Savings Plans          | Your savings plans, how much of each hourly commitment was used, unused dollars, measured savings with a hub, compute coverage, and new-plan recommendations |
 
 Reservation Advice follows all Advisor and Consumption response pages. Consumption can return HTTP 204 when there are no recommendations. Failed reads or invalid records set `CoverageIncomplete` and retain `ReadErrors` and `Note`. Available recommendations remain visible, including when another subscription or source denies access. An incomplete scan does not publish a selected-scope annual total. An empty result does not establish sufficient commitment coverage.
 
@@ -289,7 +305,7 @@ Consumption request filters use URL encoding and retain the selected subscriptio
 
 Advisor duplicate detection retains assessed-resource identity, recommendation type, and purchase options. Resource Graph uses a separate assessed-target field so the SDK's recommendation resource ID cannot replace the target identity. Only equivalent generation records are collapsed. The HTML report provides each target's resource ID in its resource details, and the console lists the full IDs. Invalid Advisor records are reported individually without dropping later valid records. Annual estimates remain unavailable when options can cover the same usage, including alternative terms and overlapping reservation and savings plan advice. Review each option before purchasing. Advisor and Consumption are separate views, not amounts to add together.
 
-Consumption purchase rows retain the returned commitment term and lookback period. Their modeled amounts describe that lookback, not annual savings or the full commitment price. Modern `{currency, value}` amounts retain each amount's currency. Legacy numeric amounts without currency are labeled unknown. Costs with and without reservations can carry different currencies; do not subtract or combine them without a verified common currency. Raw results and CSV exports retain these fields and scan diagnostics. HTML and console output distinguish purchase options from annual Advisor estimates.
+Consumption purchase rows retain the returned commitment term and lookback period. Their modeled amounts describe that lookback, not annual savings or the full commitment price. Modern `{currency, value}` amounts retain each amount's currency. Legacy numeric amounts, which EA reservation recommendations still return, carry no currency. When Cost Data ran, they're shown in the subscription's billing currency, `CurrencySource` says so, and `Note` counts them. Otherwise they're labeled unknown. Costs with and without reservations can carry different currencies; do not subtract or combine them without a verified common currency. Raw results and CSV exports retain these fields and scan diagnostics. HTML and console output distinguish purchase options from annual Advisor estimates.
 
 Commitment utilization shows all returned reservations and savings plans, with their IDs and latest returned usage periods. Missing SKU or resource-kind metadata triggers a targeted [reservation details](https://learn.microsoft.com/rest/api/reserved-vm-instances/reservation/get?view=rest-reserved-vm-instances-2022-11-01) lookup; a returned name is accepted only when its resource ID matches. Denied or invalid metadata retains the ID and known utilization. Provisioning state and billing scope aren't substituted for SKU or kind. Missing percentages and absent commitment types have unavailable averages, not 0%; a measured 0% remains zero. Averages are unweighted and aren't reported for incomplete coverage. The selected subscriptions identify their owning billing accounts or profiles, not a subscription filter on those owners' commitments. Empty or unavailable scoped results never trigger tenant-wide reservation-order reads.
 
@@ -297,9 +313,23 @@ The scan keeps the **Savings Realized** name for compatibility. Reservation and 
 
 Commitment estimates cover usage charges in the captured UTC month-to-date period and retain the billing currency. Purchases, refunds, and unused commitment charges are excluded before aggregation. Unknown, nonmonetary, or mixed billing currencies stop the scan instead of producing a combined amount. Negative usage adjustments also stop the estimate because the assumed discount can't produce a comparable savings amount. Use `RISavingsMonthToDate`, `SPSavingsMonthToDate`, and `CommitmentSavingsMonthToDate`, together with `Currency` and `Period`.
 
+The scan's second query reads amortized cost, because unused reservation and savings plan charges appear only there. `UnusedReservationAmortized` and `UnusedSavingsPlanAmortized` are measured amounts for the same period. The same query gives commitment coverage of compute: amortized usage in Virtual Machines, Azure App Service, Container Instances, Azure Container Apps, Functions, Azure Spring Apps, and Azure Dedicated Host that a reservation or savings plan covered, out of covered plus on-demand compute. Spot isn't counted. `CommitmentCoveragePct`, `ComputeCommittedAmortized`, `ComputeOnDemandAmortized`, and `CoverageBasis` hold the result.
+
 When the scan queries subscriptions individually and a request fails for some of them, it keeps the subscriptions it read in full, because a subscription counts only when both of its queries succeed. `CoverageIncomplete`, `FailedSubscriptionCount`, and `Note` identify the gap, and the commitment totals cover only the other subscriptions. The effective savings rate and commitment coverage KPIs show Unavailable instead of a partial total. The scan fails only when no subscription could be read or the data can't be trusted.
 
 The AHB estimate is separate: `AHBSavingsMonthly` represents 730 hours for the current VM inventory in USD, using a retail Windows license premium or a USD 50 per-VM fallback. `AHBCurrency` and `AHBPeriod` identify those units. The scan doesn't combine these amounts or annualize them. The legacy `RISavingsMonthly`, `SPSavingsMonthly`, `TotalMonthly`, and `TotalAnnual` fields remain present but are empty.
+
+**Savings Plans** answers a savings plan review on its own, so it's useful even as the only selected scan:
+
+- **Plans**: name, term, billing, scope, hourly commitment, start, expiry, renewal, and 1-, 7-, and 30-day utilization, from the [savings plan list](https://learn.microsoft.com/rest/api/billingbenefits/savings-plan/list-all). This needs the Savings plan reader role at tenant scope (`/providers/Microsoft.BillingBenefits`), a role on the plan, or a billing reader role. Without one, the scan says which role to ask for instead of reporting no plans.
+- **Daily utilization and unused dollars**: 30 days of [benefit utilization summaries](https://learn.microsoft.com/rest/api/cost-management/benefit-utilization-summaries/list-by-savings-plan-id) for each active plan. Unused cost is each day's unused share times the hourly commitment times 24 hours. If the daily read fails, the 30-day average is used instead.
+- **Measured savings**: with a FinOps hub, the scan reads the latest hub month. Savings are `ContractedCost` minus `EffectiveCost` on the usage the plans covered, and net savings subtract the unused commitment. The Cost Management API has no contracted price, so without a hub the scan reports covered and unused cost from the last 30 days of amortized cost, but not savings.
+- **Compute coverage**: how much compute spend reservations and savings plans covered, from the hub or from amortized cost.
+- **Recommendations**: 1-year and 3-year options from the [benefit recommendations API](https://learn.microsoft.com/rest/api/cost-management/benefit-recommendations/list) with a 30-day lookback. It asks for each subscription that has compute and an offer that can use savings plans, and for the shared scope when you have a billing reader role. The options for a scope are alternatives, and Azure sometimes returns more than one for the same term, so the report marks the best option in each scope and only that one counts toward totals. Annual savings scale the lookback savings to 8,760 hours.
+- **Findings**: plans under 95% used (under 80% is red), plans that expire within 90 days and won't renew, the best purchase option, measured net savings, and coverage under 50%. When your account can't list the plans, the unused commitment in cost data is still reported.
+- **Where to start**: the unused-commitment item counts only plans under 95% used, because a healthy plan's small remainder isn't something a fix recovers. When your account can't list the plans, it uses the unused commitment in cost data instead.
+
+Requests: one plan list, one per active plan, two per subscription with compute, and one Resource Graph query per 500 subscriptions. They go out four at a time. With a hub, cost is one Kusto query. Without one, cost is one Cost Management query at management-group scope, or one per subscription. The scan fails only when it can't read any of its sources.
 
 ### Monitoring
 
@@ -315,7 +345,7 @@ Anomaly Alerts reads each subscription's triggered alerts and alert rules four r
 
 **Budget History** supports monthly cost budgets with no filter, a tag or dimension `In` filter, or an `and` combination of those filters. An empty filter object (`{}`) means no filter. Filtered budgets use a Cost Management query with the matching filter, even when the primary cost source is a hub. Only unfiltered budgets can reuse the subscription cost trend. Results are cached separately for each subscription and exact filter, including case-sensitive tag values.
 
-Months before a budget was active for the full month remain **Unavailable**. Unsupported filters, nonmonthly periods, missing budget details, and currency mismatches also remain unavailable; the tool doesn't substitute whole-subscription spend for a filtered budget. Failed or incomplete cost queries remain errors rather than zero spend. Comparisons use the current budget amount and filter, not historical budget revisions. See the [budget filter schema](https://learn.microsoft.com/azure/templates/microsoft.consumption/2023-11-01/budgets#budgetfilter) and [Cost Management query API](https://learn.microsoft.com/rest/api/cost-management/query/usage?view=rest-cost-management-2023-11-01).
+Months before a budget was active for the full month remain **Unavailable**. Unsupported filters, nonmonthly periods, missing budget details, and currency mismatches also remain unavailable; the tool doesn't substitute whole-subscription spend for a filtered budget. Failed or incomplete cost queries remain errors rather than zero spend. Comparisons use the current budget amount and filter, not historical budget revisions. A **Change** column compares each month's actual cost with the month before for the same budget. See the [budget filter schema](https://learn.microsoft.com/azure/templates/microsoft.consumption/2023-11-01/budgets#budgetfilter) and [Cost Management query API](https://learn.microsoft.com/rest/api/cost-management/query/usage?view=rest-cost-management-2023-11-01).
 
 Current forecasts in **Budget Status** come from Azure's budget response, independently of historical actual costs. If the response omits a forecast amount or a compatible currency, the forecast remains **Unavailable**.
 
@@ -347,17 +377,20 @@ The scan modules map directly to [FinOps Foundation KPIs](https://www.finops.org
 > "Which of my resources are running on legacy or retiring SKUs?"
 
 ```text
-Legacy / Retiring Resources — 47 found across 156 subscriptions
+Legacy Resources
+  6 retired, 8 retiring, 1 not retiring
+  At USD list prices, the moves need about USD 71 a month more and could free about USD 13.
 
-By category:
-  Legacy v1 VM families        18   (Basic_A / Standard_A0-A7 / D / DS / G)
-  Unmanaged VHD disks           9   (migrate to managed disks)
-  HDD Standard_LRS ≥128GB      11   (upgrade to Premium SSD)
-  Basic SKU Public IPs          6   (retired Sep 2025 → Standard)
-  Basic SKU Load Balancers      3   (retired Sep 2025 → Standard)
+  Resource           Category               Status              Change
+  --------           --------               ------              ------
+  vm-old-a1          VM size                Retired 2024-08-31  -
+  lb-internal        Basic load balancer    Retired 2025-09-30  +USD 18.25 a month
+  agw-portal         Application Gateway v1 Retired 2026-04-28  +USD 43.80 a month
+  vm-web-01          VM size                Retiring 2028-05-01 -USD 13.14 a month
+  vm-sql-01_OsDisk   HDD OS disk            Retiring 2028-09-08 +USD 3.71 a month
 ```
 
-Legacy % = 47 ÷ total resources in scope.
+The HTML report adds why each date matters, the recommendation, and the Microsoft Learn link for each row. The scan returns candidate counts. A legacy percentage also needs a complete, comparable resource denominator; the catalog entry remains informational.
 
 ### Cost per Gigabyte Stored / Hourly Cost per CPU Core → unit economics
 
@@ -448,8 +481,8 @@ When you select **FinOps Hub**, supported scans reuse its available cost data:
 
 - **Tag data reuse**: stored cost records can supply tag inventory and cost by tag. Kusto returns aggregated tag costs. Azure Resource Graph supplies resource inventory where needed.
 - **Fewer cost queries**: hub summaries reduce Cost Management API calls. Other scans and forecast enrichment can still call Azure APIs and encounter throttling.
-- **Observed cost periods**: actual costs use the dates present in the selected subscriptions' hub data, not an assumed current-month window.
-- **Forecast enrichment**: for current-month storage data, the TUI can show a separate full-month API forecast with matching currency. It never adds that forecast to hub actuals, and it requests the forecast only when the Cost Data scan runs. The forecast is unavailable for older data and Kusto summaries, or when the API can't supply it.
+- **Observed cost periods**: actual costs use the dates present in the selected subscriptions' hub data, not an assumed current-month window. Kusto resource costs carry each subscription's charge-date range too.
+- **Forecast enrichment**: for current-month storage data, the TUI can show a separate full-month API forecast with matching currency. It never adds that forecast to hub actuals, and it requests the forecast only when the Cost Data scan runs. Hubs hold actual cost only. A hub month that has ended needs no forecast, so its forecast shows **Not needed**. For the current month from Kusto, or when the API can't supply one, it shows **Unavailable** and Scan status says why.
 - **Resource coverage**: a hub contains only resources represented in its cost data. The storage path queries Azure Resource Graph for total and untagged resource counts when available.
 
 ### FinOps hub data paths

@@ -20,8 +20,10 @@ param()
 #   (authoritative vCPUs/MemoryGB per size); they fall back to a VM-size-name
 #   heuristic only when the SKUs API is unavailable for a region.
 # - Storage GB combines provisioned managed-disk size (Resource Graph) and
-#   Storage-account used capacity (Azure Monitor UsedCapacity metric, one
-#   call per account); an unreadable account makes cost per GB unavailable.
+#   Storage-account used capacity (Azure Monitor UsedCapacity metric). In the
+#   public cloud, accounts are read 50 at a time per subscription and region;
+#   anything a batch can't answer is read per account, four at a time. An
+#   unreadable account makes cost per GB unavailable.
 # - Costs are month-to-date amortized, scoped to the selected subscriptions,
 #   grouped by meter category, with a per-subscription fallback when the
 #   management-group scope is not accessible.
@@ -129,7 +131,7 @@ function Get-StorageAccountUsedGb {
         $saQuery = @"
 resources
 | where type =~ 'microsoft.storage/storageaccounts'
-| project id
+| project id, subscriptionId, location
 "@
         $result = Search-AzGraphSafe -Query $saQuery -Subscription $SubIds -First 1000 -All
         $accounts = if ($result) { @($result.Data) } else { @() }
@@ -140,32 +142,91 @@ resources
 
     if ($accounts.Count -eq 0) { return 0.0 }
 
-    # UsedCapacity is a daily metric; a 2-day window guarantees a data point.
+    # UsedCapacity is reported hourly; a 2-day window guarantees a data point.
     $end = (Get-Date).ToUniversalTime()
     $start = $end.AddDays(-2)
     $timespan = "$($start.ToString('yyyy-MM-ddTHH:mm:ssZ'))/$($end.ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+    # The latest hourly average of each account's metric list, or $null when none was reported.
+    $readUsedBytes = {
+        param($Metrics)
+        $latest = $null
+        foreach ($metric in @($Metrics)) {
+            foreach ($ts in @($metric.timeseries)) {
+                $points = @(@($ts.data) | Where-Object { $null -ne $_.average })
+                if ($points.Count -gt 0) { $latest = [double]$points[-1].average }
+            }
+        }
+        $latest
+    }
 
     $totalBytes = 0.0
-    $unreadable = [math]::Max(0, $accounts.Count - 500)
-    foreach ($a in @($accounts | Select-Object -First 500)) {
-        try {
-            $path = "$($a.id)/providers/Microsoft.Insights/metrics?api-version=2018-01-01&metricnames=UsedCapacity&aggregation=Average&interval=P1D&timespan=$timespan"
-            $resp = Invoke-AzRestMethodWithRetry -Path $path -Method GET
-            if (-not $resp -or $resp.StatusCode -ne 200 -or -not $resp.Content) { $unreadable++; continue }
-            $json = $resp.Content | ConvertFrom-Json
-            $measured = $false
-            foreach ($metric in @($json.value)) {
-                foreach ($ts in @($metric.timeseries)) {
-                    $points = @(@($ts.data) | Where-Object { $null -ne $_.average })
-                    if ($points.Count -gt 0) { $totalBytes += [double]$points[-1].average; $measured = $true }
+    $unreadable = 0
+    $perAccount = [System.Collections.Generic.List[object]]::new()
+
+    # Batch reads: one call per 50 accounts that share a subscription and region.
+    $batchToken = $null
+    if ((Get-FinOpsArmEndpoint) -eq 'https://management.azure.com') {
+        try { $batchToken = Get-PlainAccessToken -ResourceUrl 'https://metrics.monitor.azure.com' }
+        catch { Write-Verbose "Batch metrics token unavailable; reading storage accounts one at a time. $($_.Exception.Message)" }
+    }
+    if ($batchToken) {
+        $batchHeaders = @{ 'Authorization' = "Bearer $batchToken" }
+        $batchStart = $start.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        $batchEnd = $end.ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        foreach ($group in ($accounts | Group-Object { "$($_.subscriptionId)|$(([string]$_.location).ToLowerInvariant())" })) {
+            $subscriptionId, $region = $group.Name -split '\|', 2
+            $members = @($group.Group)
+            if ($region -notmatch '^[a-z0-9]+$' -or $subscriptionId -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+                foreach ($account in $members) { $perAccount.Add($account) }
+                continue
+            }
+            for ($offset = 0; $offset -lt $members.Count; $offset += 50) {
+                $chunk = @($members[$offset..([math]::Min($offset + 49, $members.Count - 1))])
+                try {
+                    $batchUri = "https://$region.metrics.monitor.azure.com/subscriptions/$subscriptionId/metrics:getBatch?api-version=2023-10-01&metricnamespace=Microsoft.Storage/storageAccounts&metricnames=UsedCapacity&starttime=$batchStart&endtime=$batchEnd&aggregation=average&interval=PT1H"
+                    $body = @{ resourceids = @($chunk | ForEach-Object { [string]$_.id }) } | ConvertTo-Json -Depth 3 -Compress
+                    $resp = Invoke-WebRequest -Uri $batchUri -Headers $batchHeaders -Method Post -Body $body -ContentType 'application/json' -UseBasicParsing -TimeoutSec 60 -MaximumRedirection 0 -ErrorAction Stop
+                    $byId = @{}
+                    foreach ($entry in @(($resp.Content | ConvertFrom-Json).values)) {
+                        if ($entry -and $entry.resourceid) { $byId[([string]$entry.resourceid).ToLowerInvariant()] = $entry }
+                    }
+                    foreach ($account in $chunk) {
+                        $entry = $byId[([string]$account.id).ToLowerInvariant()]
+                        $bytes = if ($entry) { & $readUsedBytes $entry.value } else { $null }
+                        # An account the batch didn't measure gets its own call rather than a guess.
+                        if ($null -eq $bytes) { $perAccount.Add($account) } else { $totalBytes += $bytes }
+                    }
+                }
+                catch {
+                    Write-Verbose "Batch capacity read failed for $($chunk.Count) storage account(s) in $region; reading them one at a time. $($_.Exception.Message)"
+                    foreach ($account in $chunk) { $perAccount.Add($account) }
                 }
             }
-            # An account with no reported measurement isn't known to be empty.
-            if (-not $measured) { $unreadable++ }
         }
-        catch {
-            $unreadable++
-            Write-Verbose "Storage capacity read failed: $($_.Exception.Message)"
+    }
+    else {
+        foreach ($account in $accounts) { $perAccount.Add($account) }
+    }
+
+    # Per-account reads: sovereign clouds, missing Monitoring Reader on the
+    # subscription, or anything a batch didn't answer.
+    if ($perAccount.Count -gt 0) {
+        $requests = @(foreach ($account in $perAccount) {
+                @{ Method = 'GET'; Path = "$($account.id)/providers/Microsoft.Insights/metrics?api-version=2018-01-01&metricnames=UsedCapacity&aggregation=Average&interval=PT1H&timespan=$timespan" }
+            })
+        Invoke-AzRestMethodParallel -Requests $requests
+        foreach ($request in $requests) {
+            $resp = $request.Response
+            try {
+                if (-not $resp -or $resp.StatusCode -ne 200 -or -not $resp.Content) { throw "HTTP $(if ($resp) { $resp.StatusCode })" }
+                $bytes = & $readUsedBytes (($resp.Content | ConvertFrom-Json).value)
+                # An account with no reported measurement isn't known to be empty.
+                if ($null -eq $bytes) { $unreadable++ } else { $totalBytes += $bytes }
+            }
+            catch {
+                $unreadable++
+                Write-Verbose "Storage capacity read failed: $($_.Exception.Message)"
+            }
         }
     }
     if ($unreadable -gt 0) {

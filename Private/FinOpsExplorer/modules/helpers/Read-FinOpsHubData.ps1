@@ -1195,7 +1195,7 @@ function ConvertTo-CostDataFromHub {
         if (-not $costMap.ContainsKey($subId)) {
             $subscriptionPeriod = $costSchema.PeriodsBySubscription[$subId]
             $costMap[$subId] = @{
-                Actual = 0.0; Forecast = $null; ForecastSource = 'Unavailable'; Currency = $currency; Name = $subName
+                Actual = 0.0; Forecast = $null; ForecastSource = (Get-HubForecastStatus -PeriodEnd $subscriptionPeriod.PeriodEnd); Currency = $currency; Name = $subName
                 ActualPeriodStart = $subscriptionPeriod.PeriodStart; ActualPeriodEnd = $subscriptionPeriod.PeriodEnd
                 ActualPeriod = if ($subscriptionPeriod) { $subscriptionPeriod.Period } else { 'Unknown' }
             }
@@ -1316,6 +1316,19 @@ function ConvertTo-HubChargeDate {
     if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
     if ([string]$Value -match '^\d{8}$') { return [datetime]::ParseExact([string]$Value, 'yyyyMMdd', [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal).ToUniversalTime() }
     return [datetimeoffset]::Parse([string]$Value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal).UtcDateTime
+}
+
+# A hub holds actual cost only. A month that has ended needs no forecast; the
+# current month's forecast comes from Cost Management, not from hub data.
+function Get-HubForecastStatus {
+    param([AllowNull()][object]$PeriodEnd)
+
+    if ($null -eq $PeriodEnd) { return 'Unavailable' }
+    try { $end = ConvertTo-HubChargeDate -Value $PeriodEnd }
+    catch { return 'Unavailable' }
+    $now = [datetime]::UtcNow
+    if ($end -lt [datetime]::new($now.Year, $now.Month, 1, 0, 0, 0, [System.DateTimeKind]::Utc)) { return 'Month complete' }
+    return 'Not in hub data'
 }
 
 # Helper: pick the first present/non-empty property from a row.

@@ -244,7 +244,7 @@ src
         $costMap[$subId] = @{
             Actual         = [math]::Round([double]$row.Actual, 2)
             Forecast       = $null
-            ForecastSource = 'Unavailable'
+            ForecastSource = Get-HubForecastStatus -PeriodEnd $row.ActualPeriodEnd
             Currency       = $currency
             Name           = $subName
             ActualPeriod   = if ($row.ActualPeriodStart -and $row.ActualPeriodEnd) { '{0:yyyy-MM-dd} to {1:yyyy-MM-dd}' -f [datetime]$row.ActualPeriodStart, [datetime]$row.ActualPeriodEnd } else { 'Unknown' }
@@ -263,17 +263,27 @@ function Get-FOHubResourceCosts {
         [int]$Top = 500,
         [hashtable]$Coverage
     )
+    # Each row carries its subscription's charge-date range, the period Cost Data reports for it.
     $query = @"
 src
 | summarize Actual = sum(_cost), Currency = take_any(BillingCurrency)
     by SubscriptionId = _sub, Subscription = SubAccountName, ResourceGroup = x_ResourceGroupName, ResourceType, ResourcePath = ResourceId
 | order by Actual desc
 | take $Top
+| join kind=leftouter (src | summarize ActualPeriodStart = min(ChargePeriodStart), ActualPeriodEnd = max(ChargePeriodStart) by SubscriptionId = _sub) on SubscriptionId
+| project-away SubscriptionId1
 "@
     $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Months $Months -Coverage $Coverage
     if (-not $r.Ok) { return @{ Error = $r.Error; Source = 'Kusto' } }
 
     $out = foreach ($row in $r.Rows) {
+        $period = 'Unknown'
+        try {
+            if ($row.ActualPeriodStart -and $row.ActualPeriodEnd) {
+                $period = '{0:yyyy-MM-dd} to {1:yyyy-MM-dd}' -f (ConvertTo-HubChargeDate -Value $row.ActualPeriodStart), (ConvertTo-HubChargeDate -Value $row.ActualPeriodEnd)
+            }
+        }
+        catch { $period = 'Unknown' }
         [PSCustomObject]@{
             SubscriptionId = [string]$row.SubscriptionId
             Subscription  = if ($row.Subscription) { [string]$row.Subscription } else { 'unknown' }
@@ -283,6 +293,7 @@ src
             Actual        = [math]::Round([double]$row.Actual, 2)
             Forecast      = $null
             Currency      = if ($row.Currency) { [string]$row.Currency } else { 'USD' }
+            ActualPeriod  = $period
         }
     }
     # Sort in PowerShell too (matches ConvertTo-ResourceCostsFromHub and is

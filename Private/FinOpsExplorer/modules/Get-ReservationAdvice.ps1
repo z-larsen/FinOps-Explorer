@@ -138,12 +138,17 @@ function Get-ReservationAdvice {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [object[]]$Subscriptions
+        [object[]]$Subscriptions,
+
+        # Billing currency by subscription ID, from Cost Data. Enterprise Agreement
+        # (legacy) recommendations return amounts without a currency.
+        [hashtable]$CurrencyBySubscription
     )
 
     $allRecommendations = [System.Collections.Generic.List[PSCustomObject]]::new()
     $readErrors = [System.Collections.Generic.List[string]]::new()
     $accessDenied = $false
+    $currencyFilled = 0
 
     # Build subscription ID list and name lookup
     $subIds = @($Subscriptions | ForEach-Object { $_.Id })
@@ -396,6 +401,13 @@ advisorresources
                         $without = Get-ReservationRecommendationMoney -Amount $props.costWithNoReservedInstances
                         $with = Get-ReservationRecommendationMoney -Amount $props.totalCostWithReservedInstances
                         $saving = Get-ReservationRecommendationMoney -Amount $props.netSavings
+                        $currencySource = 'Returned by Azure'
+                        $billingCurrency = if ($CurrencyBySubscription) { [string]$CurrencyBySubscription[[string]$sub.Id] } else { '' }
+                        if ($billingCurrency -match '^[A-Z]{3}$' -and 'Unknown' -in @($without.Currency, $with.Currency, $saving.Currency)) {
+                            foreach ($money in @($without, $with, $saving)) { if ($money.Currency -eq 'Unknown') { $money.Currency = $billingCurrency } }
+                            $currencySource = 'Billing currency from Cost Data; Azure returned none'
+                            $currencyFilled++
+                        }
                         # Legacy records carry normalizedSize and no resourceType; modern carry skuName.
                         $rrSku = if ($props.skuName) { $props.skuName } elseif ($props.normalizedSize) { $props.normalizedSize } elseif ($item.sku) { $item.sku } else { '-' }
                         [void]$reservationRecs.Add([PSCustomObject]@{
@@ -413,6 +425,7 @@ advisorresources
                                 CostWithRICurrency = $with.Currency
                                 NetSavings     = $saving.Value
                                 Currency       = $saving.Currency
+                                CurrencySource = $currencySource
                                 Scope          = $props.scope
                                 LookBackPeriod = $props.lookBackPeriod
                                 FlexGroup      = $props.instanceFlexibilityGroup
@@ -496,6 +509,7 @@ advisorresources
     $notes = @(
         if ($readErrors.Count -gt 0) { "Recommendation coverage is incomplete. $($readErrors -join ' ')" }
         if ($skipNote) { $skipNote }
+        if ($currencyFilled -gt 0) { "Azure returned $(Format-ReservationCount -Count $currencyFilled -Noun 'reservation purchase recommendation') without a currency. Their amounts are shown in the subscription's billing currency from Cost Data." }
     )
 
     return [PSCustomObject]@{

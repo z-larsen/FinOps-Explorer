@@ -52,6 +52,9 @@ $helpersPath = Join-Path $PSScriptRoot 'modules\helpers'
 . (Join-Path $helpersPath 'Get-CostExport.ps1')
 . (Join-Path $helpersPath 'Resolve-CostDataSource.ps1')
 . (Join-Path $helpersPath 'Get-ScanSource.ps1')
+. (Join-Path $helpersPath 'Get-FinOpsWhereToStart.ps1')
+. (Join-Path $helpersPath 'Get-FinOpsTrend.ps1')
+. (Join-Path $helpersPath 'Get-FinOpsRetailPrice.ps1')
 . (Join-Path $helpersPath 'Get-KpiInsights.ps1')
 
 # -- Set script-scope root (some modules reference $script:ScriptRootDir) -
@@ -77,6 +80,7 @@ $modulePath = Join-Path $PSScriptRoot 'modules'
 . (Join-Path $modulePath 'Get-MaccCommitment.ps1')
 . (Join-Path $modulePath 'Get-AnomalyAlerts.ps1')
 . (Join-Path $modulePath 'Get-SavingsRealized.ps1')
+. (Join-Path $modulePath 'Get-SavingsPlanReview.ps1')
 . (Join-Path $modulePath 'Get-PolicyInventory.ps1')
 . (Join-Path $modulePath 'Get-PolicyRecommendations.ps1')
 . (Join-Path $modulePath 'Get-StorageTierAdvice.ps1')

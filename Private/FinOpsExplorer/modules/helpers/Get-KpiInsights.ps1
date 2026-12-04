@@ -374,19 +374,19 @@ function Get-KpiComputedValue {
             return (New-KpiValue "$cur $([math]::Round([double]$savings, 2)) estimated savings ($period; assumed discounts, not a measured rate)" ([math]::Round([double]$savings, 2)))
         }
         'pct-compute-covered-by-commitment' {
-            # Commitment coverage = committed eligible spend / total eligible
-            # spend (excludes Spot). Computed in Get-SavingsRealized from
-            # amortized cost grouped by pricing model.
+            # Commitment coverage = committed compute spend / total compute spend
+            # (excludes Spot). Computed in Get-SavingsRealized from amortized usage
+            # in compute meter categories, grouped by pricing model.
             if (Get-ScanField $Data 'CoverageIncomplete') { return (New-KpiValue 'Unavailable: commitment coverage could not be read for every subscription.') }
             $cov = Get-ScanField $Data 'CommitmentCoveragePct'
-            $committed = Get-ScanField $Data 'CommittedAmortized'
-            $onDemand = Get-ScanField $Data 'OnDemandAmortized'
+            $committed = Get-ScanField $Data 'ComputeCommittedAmortized'
+            $onDemand = Get-ScanField $Data 'ComputeOnDemandAmortized'
             $cur = Get-ScanField $Data 'Currency'
             if ($null -ne $cov) {
                 $detail = ''
                 if ($cur -and $null -ne $committed -and $null -ne $onDemand) {
                     $base = [double]$committed + [double]$onDemand
-                    $detail = " ($cur $([math]::Round([double]$committed, 0)) committed of $cur $([math]::Round($base, 0)) eligible)"
+                    $detail = " ($cur $([math]::Round([double]$committed, 0)) committed of $cur $([math]::Round($base, 0)) compute)"
                 }
                 return (New-KpiValue "$cov% covered by commitments$detail" ([double]$cov))
             }

@@ -20,7 +20,8 @@
 # Labels:
 #   hub             Reads the selected FinOps hub.
 #   hub + live API  Reads the hub, then calls Azure while the scan runs. Cost Data
-#                   from hub storage adds Cost Management's forecast this way.
+#                   from hub storage adds Cost Management's forecast this way, and
+#                   Savings Plans reads plans and recommendations from Azure.
 #   export          Reads the selected Cost Management export.
 #   live API        Calls Azure while the scan runs.
 #   not available   The selected source can't supply it.
@@ -55,6 +56,8 @@ function Get-ScanSourceLabel {
         if ($fn -in @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag')) { return 'hub' }
         if ($fn -eq 'Get-AIWorkloadMetrics') { if ($kusto) { return 'not available' } return 'hub' }
         if (-not $kusto -and $fn -in @('Get-TagInventory', 'Get-TagRecommendations')) { return 'hub' }
+        # Savings come from the hub; plans, utilization, and recommendations come from Azure.
+        if ($fn -eq 'Get-SavingsPlanReview') { return 'hub + live API' }
         return 'live API'
     }
     if ($source -eq 'Export') {
@@ -84,7 +87,7 @@ function Get-LiveApiNotice {
     if ($live.Count -eq 0) { return $null }
 
     $costApiScans = @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag', 'Get-CostTrend', 'Get-UnitEconomics', 'Get-AIWorkloadMetrics',
-        'Get-ReservationAdvice', 'Get-CommitmentUtilization', 'Get-SavingsRealized', 'Get-BudgetStatus', 'Get-BudgetHistory',
+        'Get-ReservationAdvice', 'Get-CommitmentUtilization', 'Get-SavingsRealized', 'Get-SavingsPlanReview', 'Get-BudgetStatus', 'Get-BudgetHistory',
         'Get-AnomalyAlerts', 'Get-BillingStructure', 'Get-ContractInfo', 'Get-MaccCommitment',
         'Get-VmCostBreakdown', 'Get-SharedCostAllocation', 'Get-UsageProportionalAllocation')
     # Orphaned Resources looks up each subscription's orphan costs with the API; a hub supplies them instead.

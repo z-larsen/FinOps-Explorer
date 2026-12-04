@@ -68,6 +68,17 @@ function Get-SavingsRealized {
     $committedAmort = 0.0
     $onDemandAmort = 0.0
     $spotAmort = 0.0
+    # Coverage counts only compute services, which savings plans and compute
+    # reservations apply to. Storage, networking, and similar charges can't be covered.
+    $computeMeterCategories = @('Virtual Machines', 'Azure App Service', 'Container Instances', 'Azure Container Apps', 'Functions', 'Azure Spring Apps', 'Azure Dedicated Host')
+    # Unused commitment hours appear only in amortized cost, as UnusedReservation and UnusedSavingsPlan charges.
+    $unusedAndComputeFilter = @{ or = @(
+            @{ dimensions = @{ name = 'ChargeType'; operator = 'In'; values = @('UnusedReservation', 'UnusedSavingsPlan') } }
+            @{ and = @(
+                    @{ dimensions = @{ name = 'ChargeType'; operator = 'In'; values = @('Usage') } }
+                    @{ dimensions = @{ name = 'MeterCategory'; operator = 'In'; values = $computeMeterCategories } }
+                ) }
+        ) }
     $details = [System.Collections.Generic.List[PSCustomObject]]::new()
 
     # -- Short-circuit: skip RI/SP queries if no commitments exist -------
@@ -88,7 +99,7 @@ function Get-SavingsRealized {
 
     # Build a Cost Management query body with the requested grouping dimensions
     function New-SavingsQueryBody {
-        param([string]$Type, [string[]]$Dimensions, [hashtable]$SubscriptionFilter)
+        param([string]$Type, [string[]]$Dimensions, [hashtable]$SubscriptionFilter, [hashtable]$Filter)
         $query = @{
             type      = $Type
             timeframe = 'Custom'
@@ -100,13 +111,14 @@ function Get-SavingsRealized {
             }
         }
         $filters = @()
-        if ($Type -eq 'AmortizedCost') {
+        if ($Filter) { $filters += $Filter }
+        elseif ($Type -eq 'AmortizedCost') {
             $filters += @{ dimensions = @{ name = 'ChargeType'; operator = 'In'; values = @('Usage') } }
         }
         if ($SubscriptionFilter) { $filters += $SubscriptionFilter }
         if ($filters.Count -eq 1) { $query.dataset.filter = $filters[0] }
         elseif ($filters.Count -gt 1) { $query.dataset.filter = @{ and = $filters } }
-        $query | ConvertTo-Json -Depth 10
+        $query | ConvertTo-Json -Depth 12
     }
 
     # Resolve named column indices from a Cost Management query result
@@ -138,35 +150,58 @@ function Get-SavingsRealized {
         return $currency
     }
 
-    # Parse an ActualCost result for UnusedReservation waste; returns detail rows
-    function Read-SavingsActual {
+    # Parse an amortized result grouped by PricingModel and ChargeType: unused
+    # commitment charges, and compute usage for commitment coverage.
+    function Read-SavingsUnusedAndCompute {
         param($Result)
         $rows = [System.Collections.Generic.List[PSCustomObject]]::new()
-        if (-not $Result -or -not $Result.properties.rows) { return $rows }
-        $m = Get-SavingsColMap -Columns $Result.properties.columns
-        foreach ($row in $Result.properties.rows) {
-            # A management-group response can include subscriptions outside the selection.
-            if ($m.SubscriptionId -ge 0 -and -not $subNameById.ContainsKey([string]$row[$m.SubscriptionId])) { continue }
-            $currency = Assert-SavingsCurrency -Row $row -Columns $m
-            $charge = if ($m.ChargeType -ge 0) { [string]$row[$m.ChargeType] } else { '' }
-            if ($charge -match 'UnusedReservation') {
-                $sub = 'All (MG scope)'
-                if ($m.SubscriptionId -ge 0) {
-                    $sid = [string]$row[$m.SubscriptionId]
-                    $sub = if ($subNameById.ContainsKey($sid)) { $subNameById[$sid] } else { $sid }
+        $unusedRi = 0.0; $unusedSp = 0.0; $computeCommitted = 0.0; $computeOnDemand = 0.0
+        if ($Result -and $Result.properties.rows) {
+            $m = Get-SavingsColMap -Columns $Result.properties.columns
+            foreach ($row in $Result.properties.rows) {
+                # A management-group response can include subscriptions outside the selection.
+                if ($m.SubscriptionId -ge 0 -and -not $subNameById.ContainsKey([string]$row[$m.SubscriptionId])) { continue }
+                $currency = Assert-SavingsCurrency -Row $row -Columns $m
+                $charge = if ($m.ChargeType -ge 0) { [string]$row[$m.ChargeType] } else { '' }
+                $pm = if ($m.PricingModel -ge 0) { [string]$row[$m.PricingModel] } else { '' }
+                $cost = [math]::Round([double]$row[$m.Cost], 2)
+                if ($charge -match 'Unused') {
+                    $isSavingsPlan = $charge -match 'SavingsPlan' -or $pm -match 'SavingsPlan'
+                    if ($isSavingsPlan) { $unusedSp += $cost } else { $unusedRi += $cost }
+                    $sub = 'All (MG scope)'
+                    if ($m.SubscriptionId -ge 0) {
+                        $sid = [string]$row[$m.SubscriptionId]
+                        $sub = if ($subNameById.ContainsKey($sid)) { $subNameById[$sid] } else { $sid }
+                    }
+                    $rows.Add([PSCustomObject]@{
+                            Subscription = $sub
+                            Category     = if ($isSavingsPlan) { 'Unused Savings Plan' } else { 'Unused Reservation' }
+                            Amount       = $cost
+                            Type         = 'Waste'
+                            Currency     = $currency
+                            Period       = $period
+                        })
                 }
-                $rows.Add([PSCustomObject]@{
-                        Subscription = $sub
-                        Category     = 'Unused Reservation'
-                        Amount       = [math]::Round([double]$row[$m.Cost], 2)
-                        Type         = 'Waste'
-                        Currency     = $currency
-                        Period       = $period
-                    })
+                elseif ($charge -eq 'Usage') {
+                    if ($pm -match 'Reservation|SavingsPlan') { $computeCommitted += $cost }
+                    elseif ($pm -and $pm -notmatch 'Spot') { $computeOnDemand += $cost }
+                }
             }
         }
-        return $rows
+        return [PSCustomObject]@{ Rows = $rows; UnusedReservation = $unusedRi; UnusedSavingsPlan = $unusedSp; ComputeCommitted = $computeCommitted; ComputeOnDemand = $computeOnDemand }
     }
+    function Add-SavingsUnusedAndCompute {
+        param($Parsed, [string]$SubscriptionName)
+        foreach ($d in $Parsed.Rows) {
+            if ($SubscriptionName) { $d.Subscription = $SubscriptionName }
+            [void]$details.Add($d)
+        }
+        $unusedTotals.Reservation += $Parsed.UnusedReservation
+        $unusedTotals.SavingsPlan += $Parsed.UnusedSavingsPlan
+        $unusedTotals.ComputeCommitted += $Parsed.ComputeCommitted
+        $unusedTotals.ComputeOnDemand += $Parsed.ComputeOnDemand
+    }
+    $unusedTotals = @{ Reservation = 0.0; SavingsPlan = 0.0; ComputeCommitted = 0.0; ComputeOnDemand = 0.0 }
 
     # Parse an AmortizedCost result for RI/SP benefit; returns rows + savings totals
     function Read-SavingsAmort {
@@ -213,16 +248,14 @@ function Get-SavingsRealized {
             Write-Host "  Calculating savings (single subscription, direct scope)..." -ForegroundColor Cyan
             $subPath = "/subscriptions/$($only.Id)/providers/Microsoft.CostManagement/query?api-version=2023-11-01"
 
-            $actualBody = New-SavingsQueryBody -Type 'ActualCost' -Dimensions @('ChargeType')
+            $actualBody = New-SavingsQueryBody -Type 'AmortizedCost' -Dimensions @('PricingModel', 'ChargeType') -Filter $unusedAndComputeFilter
             $actualResp = Invoke-AzRestMethodWithRetry -Path $subPath -Method POST -Payload $actualBody
             if (-not $actualResp -or $actualResp.StatusCode -ne 200) {
                 throw (New-CostRequestFailure -Message "Savings charge query returned HTTP $($actualResp.StatusCode); results are incomplete." -StatusCode $(if ($actualResp) { $actualResp.StatusCode }))
             }
             if ($actualResp.StatusCode -eq 200) {
                 $actualResult = Get-CostQueryResult -FirstResponse $actualResp -Payload $actualBody -Context "savings charges for $($only.Name)"
-                foreach ($d in (Read-SavingsActual -Result $actualResult)) {
-                    $d.Subscription = $only.Name; [void]$details.Add($d)
-                }
+                Add-SavingsUnusedAndCompute -Parsed (Read-SavingsUnusedAndCompute -Result $actualResult) -SubscriptionName $only.Name
             }
 
             $amortBody = New-SavingsQueryBody -Type 'AmortizedCost' -Dimensions @('PricingModel')
@@ -263,7 +296,7 @@ function Get-SavingsRealized {
                 $mgPath = "/providers/Microsoft.Management/managementGroups/$mgScopeId/providers/Microsoft.CostManagement/query?api-version=2023-11-01"
                 $subFilter = Get-CostSubscriptionFilter -Subscriptions $Subscriptions
 
-                $actualBody = New-SavingsQueryBody -Type 'ActualCost' -Dimensions @('SubscriptionId', 'ChargeType') -SubscriptionFilter $subFilter
+                $actualBody = New-SavingsQueryBody -Type 'AmortizedCost' -Dimensions @('PricingModel', 'ChargeType') -SubscriptionFilter $subFilter -Filter $unusedAndComputeFilter
                 $actualResp = Invoke-AzRestMethodWithRetry -Path $mgPath -Method POST -Payload $actualBody
                 if ($actualResp.StatusCode -in @(401, 403)) {
                     Set-MgCostScopeFailed
@@ -274,7 +307,7 @@ function Get-SavingsRealized {
                 }
                 if ($actualResp.StatusCode -eq 200) {
                     $actualResult = Get-CostQueryResult -FirstResponse $actualResp -Payload $actualBody -Context 'management-group savings charges'
-                    foreach ($d in (Read-SavingsActual -Result $actualResult)) { [void]$details.Add($d) }
+                    Add-SavingsUnusedAndCompute -Parsed (Read-SavingsUnusedAndCompute -Result $actualResult)
                 }
 
                 $amortBody = New-SavingsQueryBody -Type 'AmortizedCost' -Dimensions @('SubscriptionId', 'PricingModel') -SubscriptionFilter $subFilter
@@ -319,6 +352,7 @@ function Get-SavingsRealized {
         $committedAmort = 0.0
         $onDemandAmort = 0.0
         $spotAmort = 0.0
+        $unusedTotals = @{ Reservation = 0.0; SavingsPlan = 0.0; ComputeCommitted = 0.0; ComputeOnDemand = 0.0 }
         $subCount = $Subscriptions.Count
         $failedStatuses = [System.Collections.Generic.List[string]]::new()
         $i = 0
@@ -331,7 +365,7 @@ function Get-SavingsRealized {
             }
             $currencySnapshot = @($currencies)
             try {
-                $actualBody = New-SavingsQueryBody -Type 'ActualCost' -Dimensions @('ChargeType')
+                $actualBody = New-SavingsQueryBody -Type 'AmortizedCost' -Dimensions @('PricingModel', 'ChargeType') -Filter $unusedAndComputeFilter
 
                 $subPath = "/subscriptions/$($sub.Id)/providers/Microsoft.CostManagement/query?api-version=2023-11-01"
                 $actualResp = Invoke-AzRestMethodWithRetry -Path $subPath -Method POST -Payload $actualBody
@@ -340,12 +374,10 @@ function Get-SavingsRealized {
                 }
 
                 $subDetails = [System.Collections.Generic.List[PSCustomObject]]::new()
+                $unusedParsed = $null
                 if ($actualResp.StatusCode -eq 200) {
                     $actualResult = Get-CostQueryResult -FirstResponse $actualResp -Payload $actualBody -Context "savings charges for $($sub.Name)"
-                    foreach ($detail in (Read-SavingsActual -Result $actualResult)) {
-                        $detail.Subscription = $sub.Name
-                        [void]$subDetails.Add($detail)
-                    }
+                    $unusedParsed = Read-SavingsUnusedAndCompute -Result $actualResult
                 }
 
                 $amortBody = New-SavingsQueryBody -Type 'AmortizedCost' -Dimensions @('PricingModel')
@@ -365,6 +397,7 @@ function Get-SavingsRealized {
                 }
 
                 foreach ($detail in $subDetails) { [void]$details.Add($detail) }
+                if ($unusedParsed) { Add-SavingsUnusedAndCompute -Parsed $unusedParsed -SubscriptionName $sub.Name }
                 if ($parsed) {
                     $riSavings += $parsed.RI
                     $spSavings += $parsed.SP
@@ -435,11 +468,11 @@ resources
     $currency = if ($currencies.Count -eq 1) { @($currencies)[0] } else { $null }
     $commitmentSavings = if ($currency) { [math]::Round($riSavings + $spSavings, 2) } else { $null }
 
-    # Commitment coverage = committed eligible spend / total eligible spend.
-    # Eligible = everything except Spot (Spot cannot be covered by a commitment).
-    $eligibleBase = $committedAmort + $onDemandAmort
+    # Commitment coverage = committed compute spend / total compute spend.
+    # Spot can't be covered by a commitment, so it isn't in the base.
+    $eligibleBase = $unusedTotals.ComputeCommitted + $unusedTotals.ComputeOnDemand
     $commitmentCoverage = if ($eligibleBase -gt 0) {
-        [math]::Round(100 * $committedAmort / $eligibleBase, 1)
+        [math]::Round(100 * $unusedTotals.ComputeCommitted / $eligibleBase, 1)
     }
     else { $null }
 
@@ -462,13 +495,18 @@ resources
         CommittedAmortized    = [math]::Round($committedAmort, 2)
         OnDemandAmortized     = [math]::Round($onDemandAmort, 2)
         SpotAmortized         = [math]::Round($spotAmort, 2)
+        ComputeCommittedAmortized = [math]::Round($unusedTotals.ComputeCommitted, 2)
+        ComputeOnDemandAmortized  = [math]::Round($unusedTotals.ComputeOnDemand, 2)
         CommitmentCoveragePct = $commitmentCoverage
+        CoverageBasis         = "Amortized usage for $period in $($computeMeterCategories -join ', '), excluding Spot."
+        UnusedReservationAmortized = [math]::Round($unusedTotals.Reservation, 2)
+        UnusedSavingsPlanAmortized = [math]::Round($unusedTotals.SavingsPlan, 2)
         Details               = @($details)
         IsEstimate            = $true
         CoverageIncomplete    = $coverageIncomplete
         FailedSubscriptionCount = $failedSubscriptionCount
         Note                  = $coverageNote
-        EstimateBasis         = "Commitment estimates cover usage charges for $period in the reported billing currency, using assumed $([int]($riDiscountRate * 100))% reservation and $([int]($spDiscountRate * 100))% savings plan discounts. Purchases, refunds, and unused commitment charges are excluded from that estimate. AHB is a separate USD estimate for 730 hours on the current VM inventory, using retail license premiums or a USD 50 per-VM fallback. These amounts are not combined or annualized. Monthly commitment and combined total fields are unavailable; use the month-to-date fields. Validate against matching pay-as-you-go rates and benefit usage before reporting realized savings."
+        EstimateBasis         = "Commitment estimates cover usage charges for $period in the reported billing currency, using assumed $([int]($riDiscountRate * 100))% reservation and $([int]($spDiscountRate * 100))% savings plan discounts. Purchases, refunds, and unused commitment charges are excluded from that estimate; unused charges are measured separately from amortized cost. AHB is a separate USD estimate for 730 hours on the current VM inventory, using retail license premiums or a USD 50 per-VM fallback. These amounts are not combined or annualized. Monthly commitment and combined total fields are unavailable; use the month-to-date fields. Validate against matching pay-as-you-go rates and benefit usage before reporting realized savings. For measured savings plan savings, run the Savings Plans scan with a FinOps hub."
         HasData               = ($null -ne $commitmentSavings -or $ahbSavings -gt 0 -or $details.Count -gt 0)
     }
 }

@@ -25,6 +25,18 @@ function Format-BudgetAmount {
     catch { return 'Unavailable' }
 }
 
+# A subscription's full-month forecast as shown in reports. A month that has
+# ended needs none, so it isn't reported as missing.
+function Format-CostForecast {
+    param([AllowNull()]$Entry, [string]$Currency)
+
+    $source = [string]$Entry.ForecastSource
+    if ($source -eq 'Month complete') { return 'Not needed' }
+    if (-not $source -or $source -in @('Actual', 'Unavailable', 'Not in hub data')) { return 'Unavailable' }
+    if (-not $PSBoundParameters.ContainsKey('Currency')) { $Currency = [string]$Entry.Currency }
+    return Format-BudgetAmount -Value $Entry.Forecast -Currency $Currency
+}
+
 function Get-BudgetStatus {
     [CmdletBinding()]
     param(
