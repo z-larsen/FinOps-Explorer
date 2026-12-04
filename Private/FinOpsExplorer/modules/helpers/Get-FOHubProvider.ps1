@@ -34,11 +34,19 @@ param()
 #
 # Cost parity: actual-cost summaries use BilledCost, including measured zero.
 #
+# Coverage: a selected subscription with no rows in the reporting window fails
+# the query unless the caller passes -Coverage @{}. That hashtable then receives
+# MissingSubscriptionIds, FirstMonth, and LastMonth (yyyy-MM), so the caller can
+# report the gap. A query where no selected subscription has rows always fails.
+#
 # ── Functions ───────────────────────────────────────────────────
 # Resolve-FOHubProvider     Decide provider (override | none)
 # Get-FOHubCostSummary      -> @{ subId = @{ Actual; Forecast; Currency } }
 # Get-FOHubResourceCosts    -> @(PSCustomObject Subscription/RG/Type/Path/...)
+# Get-FOHubResourceCostsById -> @{ Costs; Month; MissingSubscriptionIds } for named resources
 # Get-FOHubCostByTag        -> @{ TagsQueried; CostByTag; NoTagsFound; ... }
+# New-FOHubCoverage         -> coverage record for the scan runner and report
+# Add-FOHubCoverageNote     Mark hub-sourced results as limited, with the note
 #
 # Prerequisites:
 # - Invoke-FOHubKustoQuery.ps1, Get-PlainAccessToken.ps1
@@ -112,12 +120,16 @@ function Invoke-FOHubCostQuery {
         [Parameter(Mandatory)][hashtable]$Provider,
         [Parameter(Mandatory)][string]$Query,
         [string[]]$SubscriptionIds,
-        [int]$Months = 1
+        [int]$Months = 1,
+        [hashtable]$Coverage
     )
 
     $scope = Get-FOHubScopeClause -SubscriptionIds $SubscriptionIds
-    $expectedIds = ConvertTo-Json -InputObject @($SubscriptionIds | Where-Object { $_ } | ForEach-Object { ([guid]$_).ToString() }) -Compress
+    $selectedIds = @($SubscriptionIds | Where-Object { $_ } | ForEach-Object { ([guid]$_).ToString() } | Select-Object -Unique)
+    $expectedIds = ConvertTo-Json -InputObject $selectedIds -Compress
+    $back = [math]::Max(0, $Months - 1)
     # Set difference is case-sensitive; extracted IDs must match the normalized GUIDs.
+    # Months are returned as text so the client's time zone can't shift them.
     $validatedQuery = @"
 $(Get-FOHubAnchorLet)
 let src = Costs
@@ -127,8 +139,9 @@ $scope
 let validation = src
 | summarize _InvalidCosts = countif(isnull(_cost) or not(isfinite(_cost)) or isempty(BillingCurrency) or isnull(ChargePeriodStart)),
     _CurrencyCount = array_length(make_set(BillingCurrency, 2)), _SourceRows = count(),
-    _MissingSubscriptions = array_length(set_difference(dynamic($expectedIds), make_set(_sub)))
-| extend _CostValidation = true;
+    _MissingSubscriptions = array_length(set_difference(dynamic($expectedIds), make_set(_sub))),
+    _MissingSubscriptionIds = strcat_array(set_difference(dynamic($expectedIds), make_set(_sub)), ',')
+| extend _CostValidation = true, _FirstMonth = format_datetime(datetime_add('month', -$back, _anchor), 'yyyy-MM'), _LastMonth = format_datetime(_anchor, 'yyyy-MM');
 union validation, (
 $Query
 )
@@ -136,11 +149,32 @@ $Query
     $result = Invoke-FOHubProviderQuery -Provider $Provider -Query $validatedQuery
     if (-not $result.Ok) { return $result }
     $validation = @($result.Rows | Where-Object { $_._CostValidation -eq $true })
+    $failed = 'Hub cost validation failed:'
     if ($validation.Count -ne 1 -or $null -eq $validation[0]._InvalidCosts -or $null -eq $validation[0]._MissingSubscriptions -or
-        $null -eq $validation[0]._SourceRows -or $null -eq $validation[0]._CurrencyCount -or
-        $validation[0]._InvalidCosts -ne 0 -or $validation[0]._MissingSubscriptions -ne 0 -or
-        ($validation[0]._SourceRows -gt 0 -and $validation[0]._CurrencyCount -ne 1)) {
-        return @{ Ok = $false; Rows = @(); Error = 'Hub cost validation failed: missing or invalid amounts, currency, dates, or subscription coverage.' }
+        $null -eq $validation[0]._SourceRows -or $null -eq $validation[0]._CurrencyCount) {
+        return @{ Ok = $false; Rows = @(); Error = "$failed the hub returned an incomplete validation result." }
+    }
+    $check = $validation[0]
+    if ($check._InvalidCosts -ne 0) {
+        return @{ Ok = $false; Rows = @(); Error = "$failed $($check._InvalidCosts) cost row(s) have a missing or invalid amount, currency, or charge date." }
+    }
+    if ($check._SourceRows -gt 0 -and $check._CurrencyCount -ne 1) {
+        return @{ Ok = $false; Rows = @(); Error = "$failed the selected rows use more than one billing currency." }
+    }
+    $missingIds = @(([string]$check._MissingSubscriptionIds) -split ',' | Where-Object { $_ })
+    if ($missingIds.Count -ne $check._MissingSubscriptions -or @($missingIds | Where-Object { $_ -cnotin $selectedIds }).Count -gt 0) {
+        return @{ Ok = $false; Rows = @(); Error = "$failed the hub returned an incomplete validation result." }
+    }
+    if ($missingIds.Count -gt 0 -and $missingIds.Count -ge $selectedIds.Count) {
+        return @{ Ok = $false; Rows = @(); Error = "$failed none of the $($selectedIds.Count) selected subscription(s) have hub cost rows for the reporting month." }
+    }
+    if ($missingIds.Count -gt 0 -and $null -eq $Coverage) {
+        return @{ Ok = $false; Rows = @(); Error = "$failed $($missingIds.Count) of $($selectedIds.Count) selected subscription(s) have no hub cost rows for the reporting month." }
+    }
+    if ($null -ne $Coverage) {
+        $Coverage.MissingSubscriptionIds = $missingIds
+        $Coverage.FirstMonth = [string]$check._FirstMonth
+        $Coverage.LastMonth = [string]$check._LastMonth
     }
     $rows = @($result.Rows | Where-Object { $_._CostValidation -ne $true })
     try {
@@ -188,14 +222,15 @@ function Get-FOHubCostSummary {
     param(
         [Parameter(Mandatory)][hashtable]$Provider,
         [string[]]$SubscriptionIds,
-        [int]$Months = 1
+        [int]$Months = 1,
+        [hashtable]$Coverage
     )
     $query = @"
 src
 | summarize Actual = sum(_cost), Currency = take_any(BillingCurrency), Name = take_any(SubAccountName),
     ActualPeriodStart = min(ChargePeriodStart), ActualPeriodEnd = max(ChargePeriodStart) by _sub
 "@
-    $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Months $Months
+    $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Months $Months -Coverage $Coverage
     if (-not $r.Ok) { return @{ Error = $r.Error; Source = 'Kusto' } }
 
     $costMap = @{}
@@ -225,7 +260,8 @@ function Get-FOHubResourceCosts {
         [Parameter(Mandatory)][hashtable]$Provider,
         [string[]]$SubscriptionIds,
         [int]$Months = 1,
-        [int]$Top = 500
+        [int]$Top = 500,
+        [hashtable]$Coverage
     )
     $query = @"
 src
@@ -234,7 +270,7 @@ src
 | order by Actual desc
 | take $Top
 "@
-    $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Months $Months
+    $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Months $Months -Coverage $Coverage
     if (-not $r.Ok) { return @{ Error = $r.Error; Source = 'Kusto' } }
 
     $out = foreach ($row in $r.Rows) {
@@ -254,6 +290,42 @@ src
     return @($out | Sort-Object -Property Actual -Descending)
 }
 
+# -- Intent: actual cost of named resources (orphan costs) ----------------
+function Get-FOHubResourceCostsById {
+    # Only resources with cost rows appear in Costs. MissingSubscriptionIds lists
+    # selected subscriptions with no hub rows at all, so their resources' costs
+    # are unknown rather than zero.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][hashtable]$Provider,
+        [string[]]$SubscriptionIds,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ResourceIds
+    )
+    $ids = @($ResourceIds | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() } | Select-Object -Unique)
+    $costs = @{}
+    $coverage = @{}
+    # Each query names the resources it reads, so a long list is split to keep the query text small.
+    for ($offset = 0; $offset -lt $ids.Count; $offset += 400) {
+        $chunk = @($ids[$offset..([math]::Min($offset + 400, $ids.Count) - 1)])
+        $query = @"
+src
+| extend _rid = tolower(ResourceId)
+| where _rid in (dynamic($(ConvertTo-Json -InputObject $chunk -Compress)))
+| summarize Cost = sum(_cost), Currency = take_any(BillingCurrency) by ResourceId = _rid
+"@
+        $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Coverage $coverage
+        if (-not $r.Ok) { return @{ Error = $r.Error; Source = 'Kusto' } }
+        foreach ($row in $r.Rows) {
+            $costs[[string]$row.ResourceId] = [pscustomobject]@{
+                Amount   = [math]::Round((Get-HubCostValue -Row $row -Column 'Cost'), 2)
+                Currency = ([string]$row.Currency).Trim().ToUpperInvariant()
+            }
+        }
+    }
+    $month = if ($coverage.LastMonth) { [datetime]::ParseExact("$($coverage.LastMonth)-01", 'yyyy-MM-dd', [cultureinfo]::InvariantCulture) } else { $null }
+    return @{ Costs = $costs; Month = $month; MissingSubscriptionIds = @($coverage.MissingSubscriptionIds | Where-Object { $_ }); Source = 'Kusto' }
+}
+
 # -- Intent: cost by tag (matches ConvertTo-CostByTagFromHub) --------------
 function Get-FOHubCostByTag {
     [CmdletBinding()]
@@ -261,7 +333,8 @@ function Get-FOHubCostByTag {
         [Parameter(Mandatory)][hashtable]$Provider,
         [string[]]$SubscriptionIds,
         [int]$Months = 1,
-        [string[]]$TagKeys
+        [string[]]$TagKeys,
+        [hashtable]$Coverage
     )
     $keys = @($TagKeys | Where-Object { $_ })
 
@@ -280,7 +353,7 @@ $tagFilter
 | extend TagValue = tostring(Tags[k])
 | summarize Cost = sum(_cost), Currency = take_any(BillingCurrency) by TagKey = k, TagValue)
 "@
-    $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Months $Months
+    $r = Invoke-FOHubCostQuery -Provider $Provider -Query $query -SubscriptionIds $SubscriptionIds -Months $Months -Coverage $Coverage
     if (-not $r.Ok) { return @{ Error = $r.Error; Source = 'Kusto' } }
 
     $currency = 'USD'
@@ -320,5 +393,79 @@ $tagFilter
         NoTagsFound   = ($costByTagOut.Count -eq 0)
         UsedTimeframe = 'Hub query period'
         Source        = 'Kusto'
+    }
+}
+
+# -- Partial coverage: report the gap, never a zero -------------------------
+function Get-FOHubSubscriptionKind {
+    # The offer type explains most gaps: Visual Studio subscriptions, for
+    # example, aren't billed through an organization's enrollment.
+    param($Subscription)
+    switch -Regex ([string]$Subscription.SubscriptionPolicies.QuotaId) {
+        '^MSDN_' { return 'Visual Studio' }
+        '^MSDNDevTest_' { return 'Dev/Test' }
+        '^EnterpriseAgreement_' { return 'Enterprise Agreement' }
+        '^PayAsYouGo_' { return 'pay-as-you-go' }
+        '^CSP_' { return 'CSP' }
+        '^Sponsored_' { return 'sponsorship' }
+        default { return 'other' }
+    }
+}
+
+function New-FOHubCoverage {
+    # Combines the -Coverage tables that hub reads filled in.
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Builds an in-memory record; changes no state.')]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Subscriptions,
+        [hashtable[]]$Coverages,
+        [string]$Source
+    )
+    $missing = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $months = [System.Collections.Generic.List[string]]::new()
+    foreach ($coverage in @($Coverages | Where-Object { $_ })) {
+        foreach ($id in @($coverage.MissingSubscriptionIds)) { if ($id) { [void]$missing.Add([string]$id) } }
+        foreach ($month in @($coverage.FirstMonth, $coverage.LastMonth)) { if ($month -match '^\d{4}-\d{2}$') { $months.Add([string]$month) } }
+    }
+    $unverified = @($Subscriptions | Where-Object { $_.Id -and $missing.Contains([string]$_.Id) })
+    $culture = [Globalization.CultureInfo]::InvariantCulture
+    $monthNames = @($months | Sort-Object -Unique | ForEach-Object { [datetime]::ParseExact($_, 'yyyy-MM', $culture).ToString('MMMM yyyy', $culture) })
+    $period = if ($monthNames.Count -eq 0) { 'the loaded hub period' } elseif ($monthNames.Count -eq 1) { $monthNames[0] } else { "$($monthNames[0]) to $($monthNames[-1])" }
+    $note = $null
+    if ($unverified.Count -gt 0) {
+        $kinds = @($unverified | Group-Object { Get-FOHubSubscriptionKind $_ } | Sort-Object -Property @{ Expression = 'Count'; Descending = $true }, Name)
+        $kindNames = @($kinds | ForEach-Object { if ($unverified.Count -eq 1) { $_.Name } else { "$($_.Count) $($_.Name)" } })
+        $kindText = if (@($kinds | Where-Object Name -NE 'other').Count -gt 0) { " ($($kindNames -join ', '))" } else { '' }
+        $rest = if ($unverified.Count -eq 1) { "The other subscription$kindText has no hub cost rows, so its costs are unverified, not zero." }
+        else { "The other $($unverified.Count)$kindText have no hub cost rows, so their costs are unverified, not zero." }
+        $note = "Hub cost data for $period covers $($Subscriptions.Count - $unverified.Count) of $($Subscriptions.Count) selected subscriptions. $rest"
+    }
+    return [PSCustomObject]@{
+        Name                      = $Source
+        CoverageIncomplete        = ($unverified.Count -gt 0)
+        CoveredSubscriptionIds    = @($Subscriptions | Where-Object { $_.Id -and -not $missing.Contains([string]$_.Id) } | ForEach-Object { [string]$_.Id })
+        UnverifiedSubscriptionIds = @($unverified | ForEach-Object { [string]$_.Id })
+        TotalSubs                 = $Subscriptions.Count
+        ScannedSubs               = $Subscriptions.Count - $unverified.Count
+        Period                    = $period
+        Scans                     = @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag')
+        Note                      = $note
+    }
+}
+
+function Add-FOHubCoverageNote {
+    # Keeps any note a result already carries. Cost data holds one entry per
+    # subscription, so -PerSubscription marks each entry instead of the table.
+    param(
+        [Parameter(Mandatory)][AllowNull()]$Output,
+        [Parameter(Mandatory)]$Coverage,
+        [switch]$PerSubscription
+    )
+    if ($null -eq $Output -or -not $Coverage.CoverageIncomplete) { return }
+    $targets = if ($PerSubscription -and $Output -is [System.Collections.IDictionary]) { @($Output.Values) } else { @($Output) }
+    foreach ($target in $targets) {
+        if ($null -eq $target) { continue }
+        $note = (@($target.Note, $Coverage.Note) | Where-Object { $_ } | Select-Object -Unique) -join ' '
+        if ($target -is [System.Collections.IDictionary]) { $target['CoverageIncomplete'] = $true; $target['Note'] = $note }
+        else { $target | Add-Member -NotePropertyMembers @{ CoverageIncomplete = $true; Note = $note } -Force }
     }
 }

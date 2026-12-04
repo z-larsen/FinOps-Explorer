@@ -1216,17 +1216,23 @@ function Invoke-FinOpsExplorer {
     # =====================================================================
     # Numbered alternative to the checkbox menu for hosts that cannot render it.
     function Select-ScanModulesLineMode {
-        param([array]$Modules)
+        param([array]$Modules, [hashtable]$DataSource, [int]$SubscriptionCount)
 
         Write-FinOpsConsole ""
         Write-FinOpsConsole "  SELECT SCANS" -ForegroundColor White
         Write-FinOpsConsole ""
+        $nameWidth = (@($Modules | ForEach-Object { ([string]$_.Name).Length }) | Measure-Object -Maximum).Maximum
+        $labels = @(foreach ($module in $Modules) { Get-ScanSourceLabel -Module $module -DataSource $DataSource })
+        $labelWidth = (@($labels | ForEach-Object { $_.Length }) | Measure-Object -Maximum).Maximum
         for ($i = 0; $i -lt $Modules.Count; $i++) {
             $mark = if ($Modules[$i].Selected) { 'x' } else { ' ' }
-            $label = if ($Modules[$i].LiveApi) { "$($Modules[$i].Name) (live API)" } else { $Modules[$i].Name }
-            Write-FinOpsConsole ("    [{0,2}] [{1}] {2}  ({3})" -f ($i + 1), $mark, $label, $Modules[$i].Category)
+            $label = if ($labelWidth) { $labels[$i].PadRight($labelWidth) + '  ' } else { '' }
+            Write-FinOpsConsole ("    [{0,2}] [{1}] {2}  {3}({4})" -f ($i + 1), $mark, ([string]$Modules[$i].Name).PadRight($nameWidth), $label, $Modules[$i].Category)
         }
         Write-FinOpsConsole ""
+        $notice = Get-LiveApiNotice -Modules $Modules -DataSource $DataSource -SubscriptionCount $SubscriptionCount
+        if ($notice) { Write-FinOpsConsole "  $notice" -ForegroundColor Yellow }
+        if ($labels -contains 'not available') { Write-FinOpsConsole "  Scans marked not available can't run from this data source. Choose the API source to run them." -ForegroundColor DarkGray }
         Write-FinOpsConsole "  Enter numbers separated by commas, 'all', or blank to keep the [x] defaults." -ForegroundColor DarkGray
         $entry = Read-FinOpsAnswer '  Scans: '
 
@@ -1259,14 +1265,17 @@ function Invoke-FinOpsExplorer {
     }
 
     function Select-ScanModules {
-        param([array]$Modules)
+        param([array]$Modules, [hashtable]$DataSource, [int]$SubscriptionCount)
 
         # -Scans, or the defaults, already carry the selection when nothing can prompt.
         if ($NonInteractive) { return $Modules }
-        if (-not (Test-FinOpsRichConsole)) { return (Select-ScanModulesLineMode -Modules $Modules) }
+        if (-not (Test-FinOpsRichConsole)) { return (Select-ScanModulesLineMode -Modules $Modules -DataSource $DataSource -SubscriptionCount $SubscriptionCount) }
 
         $cursor = 0
         $categories = $Modules | ForEach-Object { $_.Category } | Select-Object -Unique
+        # Each scan's source sits in a column after its name.
+        $nameWidth = (@($Modules | ForEach-Object { ([string]$_.Name).Length }) | Measure-Object -Maximum).Maximum + 2
+        $sourceLabels = @(foreach ($module in $Modules) { Get-ScanSourceLabel -Module $module -DataSource $DataSource })
 
         while ($true) {
             # Build display lines grouped by category
@@ -1281,7 +1290,7 @@ function Invoke-FinOpsExplorer {
                 foreach ($mod in $catModules) {
                     $idx = [array]::IndexOf($Modules, $mod)
                     $check = if ($mod.Selected) { '[x]' } else { '[ ]' }
-                    $lines += "     $check $($mod.Name)$(if ($mod.LiveApi) { ' (live API)' })"
+                    $lines += "     $check $(([string]$mod.Name).PadRight($nameWidth))$($sourceLabels[$idx])"
                     $lineToIndex[$lines.Count - 1] = $idx
                 }
                 $lines += ''
@@ -1325,12 +1334,16 @@ function Invoke-FinOpsExplorer {
                     elseif ($isActive) { 'White' }
                     elseif ($mod.Selected) { 'DarkGreen' }
                     else { 'Gray' }
-                    Write-FinOpsConsole "  $pointer $check $($mod.Name)$(if ($mod.LiveApi) { ' (live API)' })" -ForegroundColor $color
+                    Write-FinOpsConsole "  $pointer $check $(([string]$mod.Name).PadRight($nameWidth))$($sourceLabels[$lineToIndex[$i]])" -ForegroundColor $color
                 }
             }
 
             Write-FinOpsConsole ""
             Write-FinOpsConsole "  $selectedCount of $($Modules.Count) scans selected" -ForegroundColor DarkGray
+            # The notice follows the selection, so clearing slow scans updates it.
+            $notice = Get-LiveApiNotice -Modules $Modules -DataSource $DataSource -SubscriptionCount $SubscriptionCount
+            if ($notice) { Write-FinOpsConsole "  $notice" -ForegroundColor Yellow }
+            if ($sourceLabels -contains 'not available') { Write-FinOpsConsole "  Scans marked not available can't run from this data source. Choose the API source to run them." -ForegroundColor DarkGray }
             Write-FinOpsConsole ""
 
             # Read key
@@ -1410,6 +1423,7 @@ function Invoke-FinOpsExplorer {
         $results = @{}
         $total = $selected.Count
         $current = 0
+        $runClock = [System.Diagnostics.Stopwatch]::StartNew()
 
         # Pre-load Hub data if Hub source selected
         $hubCostData = $null
@@ -1418,6 +1432,7 @@ function Invoke-FinOpsExplorer {
         $hubTagInventory = $null
         $hubCostByTag = $null
         $hubScanErrors = @{}
+        $hubCoverage = $null
 
         # Scalable Kusto path: when FINOPS_HUB_KUSTO_URI configures a FinOps Hub
         # Kusto database (an ftklocal emulator or a pinned cluster), push
@@ -1465,21 +1480,28 @@ function Invoke-FinOpsExplorer {
             # the user asked to be scoped to one.
             $hubErrors = [System.Collections.Generic.List[string]]::new()
             $hubOk = 0
+            # Each read lists the selected subscriptions it found no rows for, so the
+            # covered ones are still reported and the others are shown as unverified.
+            $hubCoverages = [System.Collections.Generic.List[hashtable]]::new()
 
-            $cs = Get-FOHubCostSummary -Provider $kustoProvider -SubscriptionIds $subIdsForDisco
+            $coverage = @{}
+            $cs = Get-FOHubCostSummary -Provider $kustoProvider -SubscriptionIds $subIdsForDisco -Coverage $coverage
             if ($cs -is [System.Collections.IDictionary] -and $cs.Contains('Error') -and $cs.Error) { $hubErrors.Add("cost summary: $($cs.Error)"); $hubScanErrors['Get-CostData'] = $cs.Error }
-            else { $hubCostData = $cs; $hubOk++ }
+            else { $hubCostData = $cs; $hubOk++; $hubCoverages.Add($coverage) }
 
-            $rc = Get-FOHubResourceCosts -Provider $kustoProvider -SubscriptionIds $subIdsForDisco
+            $coverage = @{}
+            $rc = Get-FOHubResourceCosts -Provider $kustoProvider -SubscriptionIds $subIdsForDisco -Coverage $coverage
             if ($rc -is [System.Collections.IDictionary] -and $rc.Contains('Error') -and $rc.Error) { $hubErrors.Add("resource costs: $($rc.Error)"); $hubScanErrors['Get-ResourceCosts'] = $rc.Error }
-            else { $hubResourceCosts = $rc; $hubOk++ }
+            else { $hubResourceCosts = $rc; $hubOk++; $hubCoverages.Add($coverage) }
 
-            $ct = Get-FOHubCostByTag -Provider $kustoProvider -SubscriptionIds $subIdsForDisco
+            $coverage = @{}
+            $ct = Get-FOHubCostByTag -Provider $kustoProvider -SubscriptionIds $subIdsForDisco -Coverage $coverage
             if ($ct -is [System.Collections.IDictionary] -and $ct.Contains('Error') -and $ct.Error) { $hubErrors.Add("cost by tag: $($ct.Error)"); $hubScanErrors['Get-CostByTag'] = $ct.Error }
-            else { $hubCostByTag = $ct; $hubOk++ }
+            else { $hubCostByTag = $ct; $hubOk++; $hubCoverages.Add($coverage) }
 
             if ($hubOk -gt 0) {
                 Write-FinOpsConsole "  Hub data summarized in-engine (no rows loaded). Forecast is not included; choose API source for live forecast." -ForegroundColor DarkGray
+                $hubCoverage = New-FOHubCoverage -Subscriptions $Subscriptions -Coverages $hubCoverages.ToArray() -Source "FinOps Hub ($($kustoProvider.ClusterUri), $($kustoProvider.Database))"
             }
             foreach ($e in $hubErrors) {
                 Write-FinOpsConsole "  Hub query failed - $e" -ForegroundColor Yellow
@@ -1495,8 +1517,9 @@ function Invoke-FinOpsExplorer {
             Write-FinOpsConsole ""
             Write-FinOpsConsole "  Loading cost data from FinOps Hub storage (small-dataset reader)..." -ForegroundColor Green
             Write-FinOpsConsole "  For large hubs, query Kusto: set FINOPS_HUB_KUSTO_URI to the hub Kusto endpoint (ADX, Fabric, or a local emulator)." -ForegroundColor DarkGray
+            $storageCoverage = @{}
             try {
-                $hubRaw = Read-FinOpsHubData -StorageAccountName $hub.name -ResourceGroupName $hub.resourceGroup -Months 1 -SubscriptionIds $subIdsForDisco
+                $hubRaw = Read-FinOpsHubData -StorageAccountName $hub.name -ResourceGroupName $hub.resourceGroup -Months 1 -SubscriptionIds $subIdsForDisco -Coverage $storageCoverage
             }
             catch {
                 Write-FinOpsConsole "  Hub data load failed: $($_.Exception.Message)" -ForegroundColor Yellow
@@ -1504,6 +1527,7 @@ function Invoke-FinOpsExplorer {
                 $hubRaw = $null
             }
             if ($hubRaw -and @($hubRaw).Count -gt 0) {
+                $hubCoverage = New-FOHubCoverage -Subscriptions $Subscriptions -Coverages @($storageCoverage) -Source "FinOps Hub ($($hub.name))"
                 $hubTagInventory = ConvertTo-TagInventoryFromHub -HubData $hubRaw
 
                 # Hub tag coverage only reflects resources with cost data — query ARG for true counts
@@ -1571,7 +1595,8 @@ function Invoke-FinOpsExplorer {
                         $entry -and $null -ne $entry.ActualPeriodStart -and $null -ne $entry.ActualPeriodEnd -and
                         $entry.ActualPeriodStart -ge $currentMonth -and $entry.ActualPeriodEnd -lt $currentMonth.AddMonths(1)
                     })
-                if ($hubCostData -and $forecastSubscriptions.Count -gt 0) {
+                # Only Cost Data shows the forecast, so the live forecast is requested only when it runs.
+                if ($hubCostData -and $forecastSubscriptions.Count -gt 0 -and @($selected | Where-Object { $_.Fn -eq 'Get-CostData' }).Count -gt 0) {
                     try {
                         $liveCost = Get-CostData -TenantId $TenantId -Subscriptions $forecastSubscriptions -RestrictToSelected
                         foreach ($subId in $forecastSubscriptions.Id) {
@@ -1595,6 +1620,14 @@ function Invoke-FinOpsExplorer {
                 Write-FinOpsConsole '  Hub data is unavailable. Select API as the data source to run a separate live scan.' -ForegroundColor Yellow
             }
             Write-FinOpsConsole ""
+        }
+        if ($hubCoverage) {
+            $results['_source_Hub'] = $hubCoverage
+            if ($hubCoverage.Note) {
+                $DataSource.CoverageNote = $hubCoverage.Note
+                Write-FinOpsConsole "  $($hubCoverage.Note)" -ForegroundColor Yellow
+                Write-FinOpsConsole ""
+            }
         }
 
         $exportData = $null
@@ -1643,6 +1676,14 @@ function Invoke-FinOpsExplorer {
             }
         }
 
+        # Scans that read a hub or an export get their rows from the load above, so its time is kept separately.
+        $preloadSource = if ($DataSource.Source -eq 'Hub') { 'hub' }
+        elseif ($DataSource.Source -eq 'Export' -and @($selected | Where-Object { $_.Fn -in $exportScans }).Count -gt 0) { 'export' }
+        if ($preloadSource) {
+            $results['_duration_preload'] = $runClock.Elapsed.TotalSeconds
+            $results['_preload_source'] = $preloadSource
+        }
+
         $srcLabel = switch ($DataSource.Source) {
             'Hub' { if ($kustoProvider) { "FinOps Hub ($($kustoProvider.ClusterUri), $($kustoProvider.Database))" } else { "FinOps Hub ($($DataSource.HubStorage.name))" } }
             'Export' { "Cost Management export ($($DataSource.Export.Name); selected subscriptions only)" }
@@ -1652,6 +1693,10 @@ function Invoke-FinOpsExplorer {
         Write-SectionHeader "RUNNING $total SCANS"
         $srcColor = switch ($DataSource.Source) { 'Hub' { 'Green' } 'Export' { 'Cyan' } 'API' { 'Yellow' } 'GraphOnly' { 'DarkGray' } }
         Write-FinOpsConsole "  $srcLabel" -ForegroundColor $srcColor
+        # Without hub rows from storage, Orphaned Resources reads its costs from Cost Management.
+        $orphanCostsFromApi = $DataSource.Source -eq 'Hub' -and -not $kustoProvider -and -not ($hubRaw -and @($hubRaw).Count -gt 0)
+        $liveNotice = Get-LiveApiNotice -Modules $Modules -DataSource $DataSource -SubscriptionCount @($Subscriptions).Count -OrphanCostsFromApi:$orphanCostsFromApi
+        if ($liveNotice) { Write-FinOpsConsole "  $liveNotice" -ForegroundColor Yellow }
         Write-FinOpsConsole ""
 
         foreach ($mod in $selected) {
@@ -1659,8 +1704,9 @@ function Invoke-FinOpsExplorer {
             $pct = [math]::Round(($current / $total) * 100)
             $bar = ('█' * [math]::Floor($pct / 5)).PadRight(20, '░')
 
-            $liveTag = if ($DataSource.Source -eq 'Export' -and $mod.LiveApi) { ' (live API)' } else { '' }
-            Write-FinOpsConsole "  [$bar] $pct%  ($current/$total) $($mod.Name)$liveTag" -ForegroundColor White
+            $sourceLabel = Get-ScanSourceLabel -Module $mod -DataSource $DataSource
+            $sourceTag = if ($sourceLabel) { " ($sourceLabel)" } else { '' }
+            Write-FinOpsConsole "  [$bar] $pct%  ($current/$total) $($mod.Name)$sourceTag" -ForegroundColor White
 
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             try {
@@ -1826,14 +1872,24 @@ function Invoke-FinOpsExplorer {
                             $params['RestrictToSelected'] = $true
                         }
                         if ($fn -eq 'Get-OrphanedResources' -and $DataSource.Source -in @('GraphOnly', 'Export')) { $params.SkipCost = $true }
+                        # The hub already holds orphan costs, so skip one Cost Management query per subscription.
+                        if ($fn -eq 'Get-OrphanedResources' -and $DataSource.Source -eq 'Hub') {
+                            if ($kustoProvider) { $params.HubProvider = $kustoProvider }
+                            elseif ($hubRaw -and @($hubRaw).Count -gt 0) { $params.HubData = @($hubRaw) }
+                        }
                         if ($fn -eq 'Get-ResourceCosts' -and $results['Get-CostData'] -is [hashtable]) { $params.CostData = $results['Get-CostData'] }
                         $output = & $fn @params
                     }
                 }
 
+                # Results read from hub rows carry the hub's coverage gap.
+                if ($hubCoverage -and ($fn -in @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag', 'Get-AIWorkloadMetrics') -or ($fn -eq 'Get-TagInventory' -and $hubTagInventory))) {
+                    Add-FOHubCoverageNote -Output $output -Coverage $hubCoverage -PerSubscription:($fn -eq 'Get-CostData')
+                }
                 $sw.Stop()
                 $count = if ($output) { @($output).Count } else { 0 }
                 $results[$fn] = $output
+                $results["_duration_$fn"] = $sw.Elapsed.TotalSeconds
 
                 Write-FinOpsConsole "    Completed: $($mod.Name) - $count results ($([math]::Round($sw.Elapsed.TotalSeconds, 1))s)" -ForegroundColor Green
             }
@@ -1843,7 +1899,17 @@ function Invoke-FinOpsExplorer {
                 Write-FinOpsConsole "      $($_.Exception.Message)" -ForegroundColor Red
                 $results[$mod.Fn] = @()
                 $results["_error_$($mod.Fn)"] = $_.Exception.Message
+                $results["_duration_$($mod.Fn)"] = $sw.Elapsed.TotalSeconds
             }
+        }
+
+        $runClock.Stop()
+        $results['_duration_total'] = $runClock.Elapsed.TotalSeconds
+        $slowest = @(Get-ScanRunTime -Modules $selected -Results $results | Select-Object -First 3)
+        if ($slowest.Count -gt 0) {
+            $slowText = ($slowest | ForEach-Object { "$($_.Name) ($(Format-ScanDuration -Seconds $_.Seconds))" }) -join ', '
+            Write-FinOpsConsole ""
+            Write-FinOpsConsole "  Scans finished in $(Format-ScanDuration -Seconds $results['_duration_total']). Slowest: $slowText." -ForegroundColor DarkGray
         }
 
         return $results
@@ -3716,6 +3782,7 @@ tr:hover td { background: var(--surface); }
 .table-ai-tokens { min-width: 68rem; }
 .report-jump { color: var(--blue); text-underline-offset: 3px; }
 .evidence-state { font-weight: 600; white-space: nowrap; }
+.evidence-time { white-space: nowrap; }
 .story-note { color: var(--muted); font-size: 13px; margin: 8px 0 20px; max-width: 85ch; }
 .scan-notes { max-height: 18rem; overflow-y: auto; margin: 12px 0 18px; padding: 0 16px; border: 1px solid var(--light-gray); border-radius: 6px; background: #FFFFFF; }
 .scan-notes:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
@@ -3817,6 +3884,11 @@ h2[id] { scroll-margin-top: 85px; }
                         $notes += [string]$Results['_source_Export'].Note
                         if ($Results['_source_Export'].CoverageIncomplete) { $state = 'Limited data' }
                     }
+                    $hubSource = $Results['_source_Hub']
+                    if ($state -ne 'Failed' -and $hubSource.CoverageIncomplete -and $selectedMod.Fn -in @($hubSource.Scans)) {
+                        if ($notes -notcontains [string]$hubSource.Note) { $notes += [string]$hubSource.Note }
+                        $state = 'Limited data'
+                    }
                     if ($selectedMod.LiveApi) { $notes += 'Live API scan: read from Cost Management or billing APIs, not from the selected export.' }
                     if ($state -ne 'Failed' -and ($scanData.CoverageIncomplete -contains $true -or $scanData.ComplianceCoverageIncomplete -contains $true -or $scanData.DefinitionCoverageIncomplete -contains $true -or $scanData.AccessDenied -contains $true -or
                             @(@($scanData.CostIssue; $scanData.RateIssue; $scanData.AHBIssue; $scanData.Error) | Where-Object { $_ }).Count -gt 0 -or
@@ -3867,6 +3939,7 @@ h2[id] { scroll-margin-top: 85px; }
                         Anchor   = 'scan-' + ($selectedMod.Fn -replace '[^a-zA-Z0-9\-]', '')
                         Status   = $state
                         Note     = ($notes -join ' ')
+                        Duration = if ($Results.ContainsKey("_duration_$($selectedMod.Fn)")) { Format-ScanDuration -Seconds $Results["_duration_$($selectedMod.Fn)"] } else { $null }
                     }
                 })
             $errorCount = @($scanEvidence | Where-Object Status -EQ 'Failed').Count
@@ -3874,6 +3947,9 @@ h2[id] { scroll-margin-top: 85px; }
             [void]$htmlSb.Append('<div class="summary-grid">')
             [void]$htmlSb.Append("<div class=`"summary-card`"><div class=`"label`">Scans run</div><div class=`"value`">$($selectedMods.Count)</div></div>")
             [void]$htmlSb.Append("<div class=`"summary-card`"><div class=`"label`">Scans with gaps</div><div class=`"value`">$dataGapCount</div></div>")
+            if ($Results.ContainsKey('_duration_total')) {
+                [void]$htmlSb.Append("<div class=`"summary-card`"><div class=`"label`">Run time</div><div class=`"value`">$([System.Net.WebUtility]::HtmlEncode((Format-ScanDuration -Seconds $Results['_duration_total'])))</div></div>")
+            }
             if ($errorCount -gt 0) {
                 [void]$htmlSb.Append("<div class=`"summary-card`"><div class=`"label`">Errors</div><div class=`"value severity-red`">$errorCount</div></div>")
             }
@@ -3961,6 +4037,7 @@ h2[id] { scroll-margin-top: 85px; }
                     }
                     [void]$htmlSb.Append('</tbody></table></div>')
                     [void]$htmlSb.Append('<p class="story-note">Amounts remain separate by subscription, currency, and reported period. Forecasts are separate full-month estimates, not amounts to add to actual cost.</p>')
+                    if ($Results['_source_Hub'].CoverageIncomplete) { [void]$htmlSb.Append("<p class=`"guidance yellow`">$([System.Net.WebUtility]::HtmlEncode([string]$Results['_source_Hub'].Note))</p>") }
                 }
                 else { [void]$htmlSb.Append('<p class="no-data">Subscription cost totals are unavailable in this run. Other scan results do not establish a zero-spend baseline.</p>') }
                 $resourceEvidence = $scanEvidence | Where-Object Function -EQ 'Get-ResourceCosts' | Select-Object -First 1
@@ -4009,12 +4086,19 @@ h2[id] { scroll-margin-top: 85px; }
                     }
                     [void]$htmlSb.Append("<p><a class=`"report-jump`" data-target=`"$($resourceEvidence.Target)`" href=`"#$($resourceEvidence.Anchor)`">All returned resource costs</a></p></div><!-- cost-drivers -->")
                 }
-                [void]$htmlSb.Append('<h2>Scan status</h2><div class="table-scroll"><table><thead><tr><th>Scan</th><th>Evidence</th><th>Coverage and notes</th></tr></thead><tbody>')
+                $showDurations = @($scanEvidence | Where-Object { $_.Duration }).Count -gt 0
+                $durationHeader = if ($showDurations) { '<th>Run time</th>' } else { '' }
+                [void]$htmlSb.Append("<h2>Scan status</h2><div class=`"table-scroll`"><table><thead><tr><th>Scan</th><th>Evidence</th>$durationHeader<th>Coverage and notes</th></tr></thead><tbody>")
                 foreach ($evidence in $scanEvidence) {
                     $stateClass = if ($evidence.Status -eq 'Failed') { 'severity-red' } elseif ($evidence.Status -in @('Limited data', 'No data')) { 'severity-yellow' } else { '' }
-                    [void]$htmlSb.Append("<tr><td><a class=`"report-jump`" data-target=`"$($evidence.Target)`" href=`"#$($evidence.Anchor)`">$([System.Net.WebUtility]::HtmlEncode([string]$evidence.Name))</a></td><td class=`"evidence-state $stateClass`">$([System.Net.WebUtility]::HtmlEncode($evidence.Status))</td><td>$([System.Net.WebUtility]::HtmlEncode($evidence.Note))</td></tr>")
+                    $durationCell = if ($showDurations) { "<td class=`"evidence-time`">$([System.Net.WebUtility]::HtmlEncode($(if ($evidence.Duration) { [string]$evidence.Duration } else { 'Not recorded' })))</td>" } else { '' }
+                    [void]$htmlSb.Append("<tr><td><a class=`"report-jump`" data-target=`"$($evidence.Target)`" href=`"#$($evidence.Anchor)`">$([System.Net.WebUtility]::HtmlEncode([string]$evidence.Name))</a></td><td class=`"evidence-state $stateClass`">$([System.Net.WebUtility]::HtmlEncode($evidence.Status))</td>$durationCell<td>$([System.Net.WebUtility]::HtmlEncode($evidence.Note))</td></tr>")
                 }
-                [void]$htmlSb.Append('</tbody></table></div><p class="story-note">Data returned means the scan produced a result, not that every field is available or that the environment is optimized. Individual scans can use live APIs even when the primary cost source is a Hub.</p>')
+                $preloadNote = if ($showDurations -and $Results.ContainsKey('_duration_preload')) {
+                    " Loading the $($Results['_preload_source']) data took $(Format-ScanDuration -Seconds $Results['_duration_preload']) before the scans started, and the run times of scans that read it leave that out."
+                }
+                else { '' }
+                [void]$htmlSb.Append('</tbody></table></div><p class="story-note">Data returned means the scan produced a result, not that every field is available or that the environment is optimized. Individual scans can use live APIs even when the primary cost source is a Hub.' + [System.Net.WebUtility]::HtmlEncode($preloadNote) + '</p>')
                 $followUps = @(foreach ($evidence in $scanEvidence) {
                         if ($evidence.Status -in @('Failed', 'Limited data', 'No data')) {
                             [pscustomobject]@{ Evidence = $evidence; Action = 'Review the reported limits before using this scan for a decision.' }
@@ -4230,6 +4314,21 @@ h2[id] { scroll-margin-top: 85px; }
                                 }
                             }
                             $htmlCols = @('Subscription', 'Actual', 'ActualPeriod', 'Forecast', 'ForecastSource', 'Currency')
+                            $hubSource = $Results['_source_Hub']
+                            if ($hubSource.CoverageIncomplete) {
+                                # Subscriptions without hub rows are listed, not left out or shown as zero.
+                                [void]$notesSb.Append("<p class=`"guidance yellow`">$([System.Net.WebUtility]::HtmlEncode([string]$hubSource.Note))</p>")
+                                $htmlRows = @($htmlRows) + @($hubSource.UnverifiedSubscriptionIds | ForEach-Object {
+                                        [PSCustomObject]@{
+                                            Subscription   = if ($subNameLookup.ContainsKey($_)) { $subNameLookup[$_] } else { $_ }
+                                            Actual         = 'No hub cost data'
+                                            ActualPeriod   = $hubSource.Period
+                                            Forecast       = 'Unavailable'
+                                            ForecastSource = 'Unavailable'
+                                            Currency       = ''
+                                        }
+                                    })
+                            }
                         }
                     }
                     'Get-ResourceCosts' {
@@ -5040,6 +5139,7 @@ h2[id] { scroll-margin-top: 85px; }
                     Where-Object { $_ -is [string] -and -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique) -join ' '
                 $status = if ($Results.ContainsKey($errorKey)) { "ERROR: $($Results[$errorKey])" }
                 elseif ($Results['_source_Export'].CoverageIncomplete -and $mod.Fn -in @('Get-CostData', 'Get-ResourceCosts', 'Get-CostByTag', 'Get-CostTrend')) { "Limited data: $($Results['_source_Export'].Note)" }
+                elseif ($Results['_source_Hub'].CoverageIncomplete -and $mod.Fn -in @($Results['_source_Hub'].Scans)) { "Limited data: $($Results['_source_Hub'].Note)" }
                 elseif ($mod.Fn -eq 'Get-CostData' -and @(Get-CostDataIssue -Data $summaryData).Count -gt 0) { "Limited data: $((Get-CostDataIssue -Data $summaryData) -join ' ')" }
                 elseif ($summaryData.CoverageIncomplete -contains $true -or $summaryData.ComplianceCoverageIncomplete -contains $true -or $summaryData.DefinitionCoverageIncomplete -contains $true -or
                     $summaryData.AccessDenied -contains $true -or @(@($summaryData.CostIssue; $summaryData.RateIssue; $summaryData.AHBIssue; $summaryData.Error) | Where-Object { $_ }).Count -gt 0 -or
@@ -5048,6 +5148,13 @@ h2[id] { scroll-margin-top: 85px; }
                 else { 'Result returned' }
                 $summaryName = if ($mod.LiveApi) { "$($mod.Name) (live API)" } else { $mod.Name }
                 $summaryLines += "${summaryName}: $status"
+            }
+            $runTimes = @(Get-ScanRunTime -Modules $Modules -Results $Results)
+            if ($runTimes.Count -gt 0) {
+                $summaryLines += ''
+                $summaryLines += 'Run time, slowest first'
+                if ($Results.ContainsKey('_duration_total')) { $summaryLines += "Total: $(Format-ScanDuration -Seconds $Results['_duration_total'])" }
+                foreach ($runTime in $runTimes) { $summaryLines += "$($runTime.Name): $(Format-ScanDuration -Seconds $runTime.Seconds)" }
             }
             Write-FinOpsReportFile -Directory $exportDir -Name 'ScanSummary.txt' -Lines $summaryLines -ErrorAction Stop
 
@@ -5125,8 +5232,16 @@ h2[id] { scroll-margin-top: 85px; }
             $mod.LiveApi = $true
             if (-not $namedScans) { $mod.Selected = $false }
         }
-        Write-FinOpsConsole '  Export mode reads cost totals, resource costs, cost by tag, and cost trend from the selected export. Inventory, metrics, Advisor, policy, and carbon scans read Azure directly.' -ForegroundColor Cyan
-        Write-FinOpsConsole '  Scans marked (live API) are off by default. Select them to also read budgets, commitments, anomalies, and billing details from Cost Management and billing APIs.' -ForegroundColor DarkGray
+        Write-FinOpsConsole '  Export mode reads cost totals, resource costs, cost by tag, and cost trend from the selected export. Every other scan makes live API calls, and the scan menu shows each scan''s source.' -ForegroundColor Cyan
+        Write-FinOpsConsole '  Scans that need Cost Management or billing APIs, such as budgets, commitments, anomalies, and billing details, start unchecked. Select them to read those details live.' -ForegroundColor DarkGray
+    }
+
+    # The scan menu and progress lines show where each scan reads its data. A scan
+    # the selected source can't run starts unchecked unless -Scans names it.
+    $namedScanList = $Scans -and $Scans -notcontains 'All'
+    foreach ($mod in $scanModules) {
+        $mod.Source = Get-ScanSourceLabel -Module $mod -DataSource $sourceChoice
+        if ($mod.Source -eq 'not available' -and -not $namedScanList) { $mod.Selected = $false }
     }
 
     # Show active data source
@@ -5142,7 +5257,7 @@ h2[id] { scroll-margin-top: 85px; }
     Write-FinOpsConsole ""
 
     # Step 3: Pick scans
-    $finalModules = Select-ScanModules -Modules $scanModules
+    $finalModules = Select-ScanModules -Modules $scanModules -DataSource $sourceChoice -SubscriptionCount @($subs).Count
     if (-not $finalModules) {
         Write-FinOpsConsole "  Cancelled." -ForegroundColor Yellow
         return
@@ -5193,7 +5308,10 @@ h2[id] { scroll-margin-top: 85px; }
     # Step 5: Summary + export
     $liveSelected = @($finalModules | Where-Object { $_.Selected -and $_.LiveApi })
     $effectiveSource = switch ($sourceChoice.Source) {
-        'Hub' { if ($sourceChoice.HubProvider) { "FinOps Hub ($($sourceChoice.HubProvider.ClusterUri), $($sourceChoice.HubProvider.Database))" } else { "FinOps Hub ($($sourceChoice.HubStorage.name))" } }
+        'Hub' {
+            $hubLabel = if ($sourceChoice.HubProvider) { "FinOps Hub ($($sourceChoice.HubProvider.ClusterUri), $($sourceChoice.HubProvider.Database))" } else { "FinOps Hub ($($sourceChoice.HubStorage.name))" }
+            if ($sourceChoice.CoverageNote) { "$hubLabel. $($sourceChoice.CoverageNote)" } else { $hubLabel }
+        }
         'Export' { "Cost Management export ($($sourceChoice.Export.Name)). $($sourceChoice.CoverageNote)$(if ($liveSelected.Count) { " Live API scans: $(($liveSelected | ForEach-Object { $_.Name }) -join ', ')." })" }
         'API' { 'Cost Management API (real-time)' }
         'GraphOnly' { 'Resource Graph only (no cost data)' }

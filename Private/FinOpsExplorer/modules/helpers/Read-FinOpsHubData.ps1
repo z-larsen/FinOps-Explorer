@@ -910,6 +910,11 @@ function Read-FinOpsHubData {
         [Parameter()]
         [string[]]$SubscriptionIds,
 
+        # Receives the selected subscriptions that have no rows. Without it, any
+        # such subscription fails the read, because the caller can't report it.
+        [Parameter()]
+        [hashtable]$Coverage,
+
         # Larger hubs belong on the Kusto path; this reader is for small datasets.
         [Parameter()]
         [ValidateRange(1, 1000000)]
@@ -1139,9 +1144,11 @@ function Read-FinOpsHubData {
                 $covered[$rowSubscription] = $true
             }
         }
-        foreach ($subscriptionId in $wanted.Keys) {
-            if (-not $covered.ContainsKey($subscriptionId)) { throw "No hub rows for selected subscription '$subscriptionId'; cost coverage is incomplete." }
+        $missing = @($wanted.Keys | Where-Object { -not $covered.ContainsKey($_) } | Sort-Object)
+        if ($missing.Count -gt 0 -and ($null -eq $Coverage -or $covered.Count -eq 0)) {
+            throw "No hub rows for $($missing.Count) of $($wanted.Count) selected subscription(s), including '$($missing[0])'; cost coverage is incomplete."
         }
+        if ($null -ne $Coverage) { $Coverage.MissingSubscriptionIds = $missing }
         $allData = $selectedRows.ToArray()
         Write-Host "    Scoped to $($SubscriptionIds.Count) selected subscription(s): $($allData.Count) of $before rows" -ForegroundColor DarkGray
     }
@@ -1257,6 +1264,58 @@ function ConvertTo-ResourceCostsFromHub {
     }
 
     return @($resourceMap.Values | Sort-Object { $_.Actual } -Descending)
+}
+
+# Actual cost of named resources from loaded hub rows, in the shape
+# Get-FOHubResourceCostsById returns. Like that query, it reads only the latest
+# month in the rows, so an earlier month's charges aren't added in.
+function ConvertTo-ResourceCostMapFromHub {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object[]]$HubData,
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$ResourceIds,
+        [string[]]$SubscriptionIds
+    )
+
+    $wanted = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($id in $ResourceIds) { if ($id) { [void]$wanted.Add(([string]$id).ToLowerInvariant()) } }
+    $costSchema = Get-HubCostSchema -HubData $HubData
+    if ($null -eq $costSchema.PeriodEnd) { throw 'Some hub rows have no readable charge date, so the month of their costs is unknown.' }
+    $month = [datetime]::new($costSchema.PeriodEnd.Year, $costSchema.PeriodEnd.Month, 1)
+    $props = $HubData[0].PSObject.Properties.Name
+    $covered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $costs = @{}
+    # Rows share a few dates, so each date is read once.
+    $inMonth = @{}
+    foreach ($row in $HubData) {
+        $rawDate = Get-HubRowValue -Row $row -Props $props -Names @('ChargePeriodStart', 'Date', 'UsageDate', 'UsageDateTime')
+        $dateKey = [string]$rawDate
+        if (-not $inMonth.ContainsKey($dateKey)) { $inMonth[$dateKey] = (ConvertTo-HubChargeDate -Value $rawDate) -ge $month }
+        if (-not $inMonth[$dateKey]) { continue }
+        [void]$covered.Add((Get-FinOpsHubRowSubscriptionId $row))
+        $resourceId = [string](Get-HubRowValue -Row $row -Props $props -Names @('ResourceId', 'x_ResourceId'))
+        if (-not $resourceId -or -not $wanted.Contains($resourceId.ToLowerInvariant())) { continue }
+        $key = $resourceId.ToLowerInvariant()
+        if (-not $costs.ContainsKey($key)) { $costs[$key] = [pscustomobject]@{ Amount = 0.0; Currency = $costSchema.Currency } }
+        $costs[$key].Amount += Get-HubCostValue -Row $row -Column $costSchema.CostColumn
+    }
+    foreach ($cost in $costs.Values) { $cost.Amount = [math]::Round($cost.Amount, 2) }
+    return @{
+        Costs                  = $costs
+        Month                  = $month
+        MissingSubscriptionIds = @($SubscriptionIds | Where-Object { $_ -and -not $covered.Contains([string]$_) })
+        Source                 = 'Storage'
+    }
+}
+
+# A hub row's charge date in UTC, read the way Get-HubCostSchema reads it. Throws
+# when the value is missing or isn't a date.
+function ConvertTo-HubChargeDate {
+    param([AllowNull()][object]$Value)
+
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    if ([string]$Value -match '^\d{8}$') { return [datetime]::ParseExact([string]$Value, 'yyyyMMdd', [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal).ToUniversalTime() }
+    return [datetimeoffset]::Parse([string]$Value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal).UtcDateTime
 }
 
 # Helper: pick the first present/non-empty property from a row.

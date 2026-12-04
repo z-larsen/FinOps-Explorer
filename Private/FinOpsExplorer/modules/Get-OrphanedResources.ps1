@@ -22,7 +22,12 @@ function Get-OrphanedResources {
         [object[]]$Subscriptions,
 
         [Parameter()]
-        [switch]$SkipCost
+        [switch]$SkipCost,
+
+        # From a FinOps hub run: read orphan costs from the hub (a Kusto provider or
+        # loaded storage rows) instead of one Cost Management query per subscription.
+        [hashtable]$HubProvider,
+        [object[]]$HubData
     )
 
     Write-Host "  Scanning for orphaned and idle resources..." -ForegroundColor Cyan
@@ -319,7 +324,39 @@ resources
             }
         }
     )
-    if ($allOrphans.Count -gt 0 -and -not $SkipCost) {
+    $hubLookup = $allOrphans.Count -gt 0 -and -not $SkipCost -and ($HubProvider -or $HubData)
+    if ($hubLookup) {
+        $orphanIds = @(foreach ($orphan in $allOrphans) {
+                $orphan.ResourceId
+                if ($orphan.PSObject.Properties['ChildResourceIds']) { @($orphan.ChildResourceIds) }
+            })
+        try {
+            $hubCost = if ($HubProvider) { Get-FOHubResourceCostsById -Provider $HubProvider -SubscriptionIds $subIds -ResourceIds $orphanIds }
+            else { ConvertTo-ResourceCostMapFromHub -HubData $HubData -ResourceIds $orphanIds -SubscriptionIds $subIds }
+            if ($hubCost.Error) { throw $hubCost.Error }
+            foreach ($entry in $hubCost.Costs.GetEnumerator()) { $costMap[$entry.Key] = $entry.Value }
+            $missing = @($hubCost.MissingSubscriptionIds | Where-Object { $_ })
+            $costQueried = @($subIds).Count - $missing.Count
+            $costPeriodLabel = 'FinOps hub'
+            if ($hubCost.Month) {
+                $now = [datetime]::UtcNow
+                $toDate = if ($hubCost.Month.Year -eq $now.Year -and $hubCost.Month.Month -eq $now.Month) { ' to date' } else { '' }
+                $costPeriodLabel = "$($hubCost.Month.ToString('MMM yyyy'))$toDate, FinOps hub"
+            }
+            $uncovered = @($allOrphans | Where-Object { [string]$_.SubscriptionId -in $missing }).Count
+            if ($uncovered -gt 0) {
+                [void]$costFailures.Add("$uncovered orphan(s) are in subscriptions with no hub cost rows for this period, so their cost isn't shown")
+            }
+        }
+        catch {
+            Write-Host "    Couldn't read orphan costs from the hub, so Cost Management is queried instead: $($_.Exception.Message)" -ForegroundColor Yellow
+            $hubLookup = $false
+            $costMap = @{}
+            $costQueried = 0
+            $costPeriodLabel = $null
+        }
+    }
+    if ($allOrphans.Count -gt 0 -and -not $SkipCost -and -not $hubLookup) {
         foreach ($sub in $Subscriptions) {
             $costResp = $null
             $usedLabel = $null

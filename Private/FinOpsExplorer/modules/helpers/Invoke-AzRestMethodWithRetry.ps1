@@ -6,8 +6,9 @@
 param()
 
 # -- Shared Runspace Pool --------------------------------------------------
-# Created once at module load. Reused by Invoke-AzRestMethodWithRetry and
-# Search-AzGraphSafe to avoid the ~1-2s cold-start per runspace creation.
+# Created once at module load. Reused by Invoke-AzRestMethodWithRetry,
+# Invoke-AzRestMethodParallel, and Search-AzGraphSafe to avoid the ~1-2s
+# cold-start per runspace creation.
 if (-not $script:RunspacePool -or $script:RunspacePool.RunspacePoolStateInfo.State -ne 'Opened') {
     $script:RunspacePool = [runspacefactory]::CreateRunspacePool(1, 6)
     $script:RunspacePool.Open()
@@ -175,6 +176,37 @@ function Wait-ForRunspace {
     }
 }
 
+# One REST request, run in a pool runspace. A transport-level failure ("An error
+# occurred while sending the request", TLS/socket drop, token-acquisition error)
+# has no HTTP status and would otherwise re-throw out of EndInvoke as a raw
+# ErrorActionPreference=Stop exception, so it comes back as a synthetic 503 and
+# the caller degrades gracefully.
+$script:AzRestRequestScript = {
+    param($p, $m, $pl)
+    $params = @{ Path = $p; Method = $m; ErrorAction = 'Stop' }
+    if ($pl) { $params['Payload'] = $pl }
+    try {
+        $r = Invoke-AzRestMethod @params
+        $hdrs = @{}
+        if ($r.Headers) {
+            foreach ($header in $r.Headers.GetEnumerator()) { $hdrs[$header.Key] = @($header.Value) }
+        }
+        [PSCustomObject]@{
+            StatusCode = $r.StatusCode
+            Content    = $r.Content
+            Headers    = $hdrs
+        }
+    }
+    catch {
+        $msg = "$($_.Exception.Message)" -replace '[\\"]', "'"
+        [PSCustomObject]@{
+            StatusCode = 503
+            Content    = ('{"error":{"message":"' + $msg + '"}}')
+            Headers    = @{}
+        }
+    }
+}
+
 function Invoke-AzRestMethodWithRetry {
     param(
         [string]$Path,
@@ -183,7 +215,11 @@ function Invoke-AzRestMethodWithRetry {
         [int]$MaxRetries = 3,
         [int]$TimeoutSeconds = 60,
         [ValidateRange(0, 3600)]
-        [int]$MaxRetryWaitSeconds = 120
+        [int]$MaxRetryWaitSeconds = 120,
+        # A 429 or 5xx answer Invoke-AzRestMethodParallel already received. It counts as
+        # the first attempt, and the time since FirstResponseUtc counts toward its delay.
+        [object]$FirstResponse,
+        [datetime]$FirstResponseUtc = [datetime]::UtcNow
     )
     # The wait budget doesn't matter here: a request sent before the recorded time only draws another 429.
     $throttleKey = Get-CostMgmtThrottleKey -Path $Path
@@ -192,69 +228,43 @@ function Invoke-AzRestMethodWithRetry {
     }
     $retryWaitSeconds = 0.0
     for ($attempt = 0; $attempt -le $MaxRetries; $attempt++) {
-        $ps = [powershell]::Create()
-        $ps.RunspacePool = $script:RunspacePool
-        [void]$ps.AddScript({
-                param($p, $m, $pl)
-                $params = @{ Path = $p; Method = $m; ErrorAction = 'Stop' }
-                if ($pl) { $params['Payload'] = $pl }
+        $resp = $null
+        if ($attempt -eq 0 -and $FirstResponse) { $resp = $FirstResponse }
+        else {
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $script:RunspacePool
+            [void]$ps.AddScript($script:AzRestRequestScript).AddArgument($Path).AddArgument($Method).AddArgument($Payload)
+
+            $asyncResult = $ps.BeginInvoke()
+            Wait-ForRunspace -AsyncResult $asyncResult -TimeoutSeconds $TimeoutSeconds
+
+            if ($asyncResult.IsCompleted) {
                 try {
-                    $r = Invoke-AzRestMethod @params
-                    $hdrs = @{}
-                    if ($r.Headers) {
-                        foreach ($header in $r.Headers.GetEnumerator()) { $hdrs[$header.Key] = @($header.Value) }
-                    }
-                    [PSCustomObject]@{
-                        StatusCode = $r.StatusCode
-                        Content    = $r.Content
-                        Headers    = $hdrs
-                    }
+                    $raw = $ps.EndInvoke($asyncResult)
+                    $resp = if ($raw -and $raw.Count -gt 0) { $raw[0] } else { $null }
                 }
                 catch {
-                    # A transport-level failure ("An error occurred while sending
-                    # the request", TLS/socket drop, token-acquisition error) has
-                    # no HTTP status and would otherwise re-throw out of EndInvoke
-                    # as a raw ErrorActionPreference=Stop exception. Surface it as
-                    # a synthetic 503 so the caller degrades gracefully.
-                    $msg = "$($_.Exception.Message)" -replace '[\\"]', "'"
-                    [PSCustomObject]@{
+                    # Should be rare now that the runspace script catches internally,
+                    # but never let an EndInvoke failure bubble up as a raw
+                    # terminating error - degrade to a synthetic 503 instead.
+                    $ps.Dispose()
+                    Write-Warning "  REST call failed in runspace: $($_.Exception.Message)"
+                    return [PSCustomObject]@{
                         StatusCode = 503
-                        Content    = ('{"error":{"message":"' + $msg + '"}}')
+                        Content    = '{"error":{"message":"Request failed (transport error)."}}'
                         Headers    = @{}
                     }
                 }
-            }).AddArgument($Path).AddArgument($Method).AddArgument($Payload)
-
-        $asyncResult = $ps.BeginInvoke()
-        Wait-ForRunspace -AsyncResult $asyncResult -TimeoutSeconds $TimeoutSeconds
-
-        $resp = $null
-        if ($asyncResult.IsCompleted) {
-            try {
-                $raw = $ps.EndInvoke($asyncResult)
-                $resp = if ($raw -and $raw.Count -gt 0) { $raw[0] } else { $null }
             }
-            catch {
-                # Should be rare now that the runspace script catches internally,
-                # but never let an EndInvoke failure bubble up as a raw
-                # terminating error - degrade to a synthetic 503 instead.
+            else {
+                $ps.Stop()
+                Write-Warning "  REST call timed out after $($TimeoutSeconds)s: $Method $Path"
                 $ps.Dispose()
-                Write-Warning "  REST call failed in runspace: $($_.Exception.Message)"
-                return [PSCustomObject]@{
-                    StatusCode = 503
-                    Content    = '{"error":{"message":"Request failed (transport error)."}}'
-                    Headers    = @{}
-                }
+                return [PSCustomObject]@{ StatusCode = 408; Content = '{"error":{"message":"Request timed out"}}'; Headers = @{} }
             }
-        }
-        else {
-            $ps.Stop()
-            Write-Warning "  REST call timed out after $($TimeoutSeconds)s: $Method $Path"
-            $ps.Dispose()
-            return [PSCustomObject]@{ StatusCode = 408; Content = '{"error":{"message":"Request timed out"}}'; Headers = @{} }
-        }
 
-        $ps.Dispose()
+            $ps.Dispose()
+        }
 
         if (-not $resp) {
             $resp = [PSCustomObject]@{ StatusCode = 0; Content = $null; Headers = @{} }
@@ -288,6 +298,8 @@ function Invoke-AzRestMethodWithRetry {
         else {
             $retryAfter = Get-JitteredDelay -BaseSeconds ([math]::Min(10 * [math]::Pow(2, $attempt), 60))
         }
+        # Part of an earlier answer's delay has passed while the other requests finished.
+        if ($attempt -eq 0 -and $FirstResponse) { $retryAfter = [math]::Max(0.0, $retryAfter - ([datetime]::UtcNow - $FirstResponseUtc).TotalSeconds) }
         if ($retryAfter -gt ($MaxRetryWaitSeconds - $retryWaitSeconds)) {
             Write-Warning "Azure returned HTTP $($resp.StatusCode); retry requires $([math]::Ceiling($retryAfter)) seconds, exceeding the remaining retry wait budget. No early retry was sent."
             return $resp
@@ -303,4 +315,98 @@ function Invoke-AzRestMethodWithRetry {
         $retryWaitSeconds += $retryAfter
     }
     return $resp
+}
+
+# Sends independent requests a few at a time through the shared runspace pool and
+# sets each request's Response, in the shape Invoke-AzRestMethodWithRetry returns.
+# A throttled (429) or server-error answer is retried one request at a time through
+# Invoke-AzRestMethodWithRetry, so its backoff and throttle-window rules still
+# apply, and the answer's delay counts from when it arrived. Each request is a
+# hashtable with Path, and optionally Method (default GET) and Payload.
+function Invoke-AzRestMethodParallel {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Requests,
+        [ValidateRange(1, 6)][int]$ThrottleLimit = 4,
+        [int]$TimeoutSeconds = 60,
+        [ValidateRange(0, 3600)][int]$MaxRetryWaitSeconds = 120
+    )
+
+    $queue = [System.Collections.Generic.Queue[hashtable]]::new()
+    foreach ($request in $Requests) {
+        if (-not $request.Method) { $request.Method = 'GET' }
+        # Scans only read. POST covers query APIs such as Cost Management and Resource Graph.
+        if ($request.Method -notin @('GET', 'POST')) { throw "Invoke-AzRestMethodParallel sends only GET and POST requests, not $($request.Method)." }
+        $request.Response = $null
+        $queue.Enqueue($request)
+    }
+
+    $running = [System.Collections.Generic.List[hashtable]]::new()
+    $retries = [System.Collections.Generic.List[hashtable]]::new()
+    while ($queue.Count -gt 0 -or $running.Count -gt 0) {
+        while ($running.Count -lt $ThrottleLimit -and $queue.Count -gt 0) {
+            $request = $queue.Dequeue()
+            # As in Invoke-AzRestMethodWithRetry, a request sent while a throttle window is open
+            # only draws another 429. That includes a window an earlier answer in this call opened.
+            $throttleKey = Get-CostMgmtThrottleKey -Path $request.Path
+            if ($throttleKey -and (Get-CostMgmtThrottleRemaining -Key $throttleKey) -gt 0) {
+                $request.Response = New-CostMgmtSkippedResponse -Key $throttleKey
+                continue
+            }
+            $ps = [powershell]::Create()
+            $ps.RunspacePool = $script:RunspacePool
+            [void]$ps.AddScript($script:AzRestRequestScript).AddArgument($request.Path).AddArgument($request.Method).AddArgument($request.Payload)
+            $running.Add(@{ Request = $request; PS = $ps; Async = $ps.BeginInvoke(); Deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds) })
+        }
+
+        $finished = @($running | Where-Object { $_.Async.IsCompleted -or [datetime]::UtcNow -ge $_.Deadline })
+        if ($finished.Count -eq 0) {
+            Wait-WithDispatcher -Milliseconds 50
+            continue
+        }
+        foreach ($job in $finished) {
+            [void]$running.Remove($job)
+            $arrivedUtc = [datetime]::UtcNow
+            $response = $null
+            if ($job.Async.IsCompleted) {
+                try {
+                    $raw = $job.PS.EndInvoke($job.Async)
+                    if ($raw -and $raw.Count -gt 0) { $response = $raw[0] }
+                }
+                catch {
+                    Write-Warning "  REST call failed in runspace: $($_.Exception.Message)"
+                    $response = [PSCustomObject]@{ StatusCode = 503; Content = '{"error":{"message":"Request failed (transport error)."}}'; Headers = @{} }
+                }
+            }
+            else {
+                $job.PS.Stop()
+                Write-Warning "  REST call timed out after $($TimeoutSeconds)s: $($job.Request.Method) $($job.Request.Path)"
+                $response = [PSCustomObject]@{ StatusCode = 408; Content = '{"error":{"message":"Request timed out"}}'; Headers = @{} }
+            }
+            $job.PS.Dispose()
+
+            if (-not $response) { $response = [PSCustomObject]@{ StatusCode = 0; Content = '{}'; Headers = @{} } }
+            elseif ($null -eq $response.Content) {
+                $response = [PSCustomObject]@{ StatusCode = $response.StatusCode; Content = '{}'; Headers = if ($response.Headers) { $response.Headers } else { @{} } }
+            }
+            $isThrottled = $response.StatusCode -eq 429
+            if (-not $isThrottled -and -not ($response.StatusCode -ge 500 -and $response.StatusCode -le 599)) {
+                $job.Request.Response = $response
+                continue
+            }
+            # As in Invoke-AzRestMethodWithRetry, a wait longer than a retry would spend closes this API to the requests still queued.
+            $throttleKey = Get-CostMgmtThrottleKey -Path $job.Request.Path
+            $serverDelay = Get-ServerRetryDelay -Headers $response.Headers -IsThrottled $isThrottled
+            if ($isThrottled -and $throttleKey -and $serverDelay -gt [math]::Max($MaxRetryWaitSeconds, $script:CostMgmtLongDelaySeconds)) {
+                Register-CostMgmtThrottle -Key $throttleKey -Seconds $serverDelay
+                $job.Request.Response = $response
+                continue
+            }
+            $retries.Add(@{ Request = $job.Request; Response = $response; ArrivedUtc = $arrivedUtc })
+        }
+    }
+
+    foreach ($retry in $retries) {
+        $request = $retry.Request
+        $request.Response = Invoke-AzRestMethodWithRetry -Path $request.Path -Method $request.Method -Payload $request.Payload -TimeoutSeconds $TimeoutSeconds -MaxRetryWaitSeconds $MaxRetryWaitSeconds -FirstResponse $retry.Response -FirstResponseUtc $retry.ArrivedUtc
+    }
 }

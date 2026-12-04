@@ -29,8 +29,28 @@ function Get-AnomalyAlerts {
     $readErrors = [Collections.Generic.List[string]]::new()
 
     $i = 0
+    $sent = 0
+    $requests = @{}
     foreach ($sub in $Subscriptions) {
         $i++
+        if ($i -gt $sent) {
+            # Each subscription needs two reads that don't depend on each other, so
+            # send the next few subscriptions' reads together, a few at a time.
+            $batch = [System.Collections.Generic.List[hashtable]]::new()
+            while ($sent -lt $subCount -and $batch.Count -lt 16) {
+                $batchSub = $Subscriptions[$sent]
+                $requests[$sent] = @{
+                    Alerts = @{ Method = 'GET'; Path = "/subscriptions/$($batchSub.Id)/providers/Microsoft.CostManagement/alerts?api-version=2023-09-01" }
+                    Rules  = @{ Method = 'GET'; Path = "/subscriptions/$($batchSub.Id)/providers/Microsoft.CostManagement/scheduledActions?api-version=2023-03-01" }
+                }
+                $batch.Add($requests[$sent].Alerts)
+                $batch.Add($requests[$sent].Rules)
+                $sent++
+            }
+            Invoke-AzRestMethodParallel -Requests $batch.ToArray()
+        }
+        $subRequests = $requests[$i - 1]
+        $requests.Remove($i - 1)
         if ($i -eq 1 -or $i -eq $subCount -or ($subCount -gt 5 -and $i % [math]::Max(1, [int]($subCount / 10)) -eq 0)) {
             if (Get-Command Update-ScanStatus -ErrorAction SilentlyContinue) {
                 Update-ScanStatus "Querying anomaly alerts ($i/$subCount subs)..."
@@ -39,8 +59,7 @@ function Get-AnomalyAlerts {
 
         # -- Triggered Cost Management alerts --
         try {
-            $alertPath = "/subscriptions/$($sub.Id)/providers/Microsoft.CostManagement/alerts?api-version=2023-09-01"
-            $resp = Invoke-AzRestMethodWithRetry -Path $alertPath -Method GET
+            $resp = $subRequests.Alerts.Response
             $data = Get-FinOpsListResult -FirstResponse $resp -Context "alerts for $($sub.Name)"
 
             if ($resp -and $resp.StatusCode -eq 200 -and $resp.Content) {
@@ -110,8 +129,7 @@ function Get-AnomalyAlerts {
 
         # -- Configured anomaly alert rules (InsightAlert scheduled actions) --
         try {
-            $saPath = "/subscriptions/$($sub.Id)/providers/Microsoft.CostManagement/scheduledActions?api-version=2023-03-01"
-            $resp = Invoke-AzRestMethodWithRetry -Path $saPath -Method GET
+            $resp = $subRequests.Rules.Response
             $data = Get-FinOpsListResult -FirstResponse $resp -Context "scheduled actions for $($sub.Name)"
 
             if ($resp -and $resp.StatusCode -eq 200 -and $resp.Content) {

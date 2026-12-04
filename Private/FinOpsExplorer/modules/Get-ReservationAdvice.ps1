@@ -31,6 +31,109 @@ function Get-ReservationRecommendationMoney {
     return [pscustomobject]@{ Value = [math]::Round($number, 2); Currency = $currency }
 }
 
+# How often the purchase-recommendation loop reports progress, in seconds.
+$script:ReservationProgressSeconds = 30
+
+# Resource Graph types that show a subscription could have usage for each
+# reservation type. Compute includes services that start VMs on demand, since
+# those VMs can be gone during the scan and still have usage in the 30-day
+# lookback. An entry that ends in / matches every type from that provider.
+$script:ReservationComputeTypes = @(
+    'microsoft.compute/virtualmachines', 'microsoft.compute/virtualmachinescalesets', 'microsoft.compute/cloudservices',
+    'microsoft.compute/hostgroups', 'microsoft.compute/hostgroups/hosts', 'microsoft.containerservice/managedclusters',
+    'microsoft.batch/batchaccounts', 'microsoft.databricks/workspaces', 'microsoft.machinelearningservices/workspaces',
+    'microsoft.hdinsight/clusters', 'microsoft.redhatopenshift/openshiftclusters', 'microsoft.servicefabric/managedclusters'
+)
+$script:ReservationTypeEvidence = @{
+    VirtualMachines   = $script:ReservationComputeTypes
+    SQLDatabases      = @('microsoft.sql/')
+    PostgreSQL        = @('microsoft.dbforpostgresql/')
+    ManagedDisk       = @('microsoft.compute/disks') + $script:ReservationComputeTypes
+    MySQL             = @('microsoft.dbformysql/')
+    RedHat            = $script:ReservationComputeTypes
+    MariaDB           = @('microsoft.dbformariadb/')
+    RedisCache        = @('microsoft.cache/')
+    CosmosDB          = @('microsoft.documentdb/', 'microsoft.dbforpostgresql/servergroupsv2')
+    SqlDataWarehouse  = @('microsoft.sql/', 'microsoft.synapse/')
+    SUSELinux         = $script:ReservationComputeTypes
+    AppService        = @('microsoft.web/serverfarms', 'microsoft.web/hostingenvironments')
+    BlockBlob         = @('microsoft.storage/storageaccounts')
+    AzureDataExplorer = @('microsoft.kusto/', 'microsoft.synapse/')
+    VMwareCloudSimple = @('microsoft.vmwarecloudsimple/', 'microsoft.avs/')
+}
+
+# Reservation discounts apply only to Enterprise Agreement, Microsoft Customer
+# Agreement, pay-as-you-go (MS-AZR-0003P and MS-AZR-0023P), CSP, and Sponsorship
+# subscriptions. These quota IDs belong only to other offers. MSDNDevTest_ isn't
+# listed because EA, MCA, and pay-as-you-go Dev/Test offers share it.
+# https://learn.microsoft.com/azure/cost-management-billing/reservations/prepare-buy-reservation
+# https://learn.microsoft.com/azure/cost-management-billing/costs/understand-cost-mgt-data#supported-microsoft-azure-offers
+function Get-ReservationIneligibleOffer {
+    param($Subscription)
+
+    switch -Regex ([string]$Subscription.SubscriptionPolicies.QuotaId) {
+        '^MSDN_' { return 'Visual Studio' }
+        '^MPN_' { return 'partner benefit' }
+        '^(FreeTrial|LightweightTrial)_' { return 'free trial' }
+        '^AzurePass_' { return 'Azure Pass' }
+        '^AzureInOpen_' { return 'Azure in Open' }
+        '^AzureForStudents' { return 'Azure for Students' }
+    }
+    return $null
+}
+
+function Test-ReservationTypeEvidence {
+    param([string[]]$ResourceTypes, [string[]]$Evidence)
+
+    foreach ($entry in $Evidence) {
+        foreach ($type in $ResourceTypes) {
+            if ($type -eq $entry -or ($entry.EndsWith('/') -and $type.StartsWith($entry, [StringComparison]::OrdinalIgnoreCase))) { return $true }
+        }
+    }
+    return $false
+}
+
+# Maps each subscription with readable resources to the reservation types worth
+# requesting. A subscription it leaves out gets every type: it might be empty,
+# or the signed-in account might not have Reader access to its resources.
+function Get-ReservationTypePlan {
+    param(
+        [Parameter(Mandatory)][string[]]$SubscriptionIds,
+        [Parameter(Mandatory)][string[]]$ReservationTypes
+    )
+
+    $query = 'resources | summarize ResourceCount = count(), ResourceTypes = make_set(type) by subscriptionId'
+    $plan = @{}
+    # Resource Graph returns only the first page of a summarize, so each query
+    # covers fewer subscriptions than one page holds.
+    $chunkSize = 500
+    for ($offset = 0; $offset -lt $SubscriptionIds.Count; $offset += $chunkSize) {
+        $last = [math]::Min($offset + $chunkSize, $SubscriptionIds.Count) - 1
+        $result = Search-AzGraphSafe -Query $query -Subscription @($SubscriptionIds[$offset..$last]) -First 1000 -All
+        if ($null -eq $result -or $null -eq $result.Data) { throw 'The resource inventory response is unreadable.' }
+        foreach ($row in @($result.Data)) {
+            $count = 0L
+            if ([string]::IsNullOrWhiteSpace([string]$row.subscriptionId) -or -not [long]::TryParse([string]$row.ResourceCount, [ref]$count)) {
+                throw 'The resource inventory returned a row without a subscription ID or resource count.'
+            }
+            if ($count -le 0) { continue }
+            $types = @($row.ResourceTypes | Where-Object { $_ } | ForEach-Object { ([string]$_).ToLowerInvariant() })
+            $plan[[string]$row.subscriptionId] = @($ReservationTypes | Where-Object {
+                    -not $script:ReservationTypeEvidence.ContainsKey($_) -or
+                    (Test-ReservationTypeEvidence -ResourceTypes $types -Evidence $script:ReservationTypeEvidence[$_])
+                })
+        }
+    }
+    return $plan
+}
+
+function Format-ReservationCount {
+    param([long]$Count, [string]$Noun)
+
+    $label = if ($Count -eq 1) { $Noun } else { "${Noun}s" }
+    return ('{0:N0} {1}' -f $Count, $label)
+}
+
 function Get-ReservationAdvice {
     [CmdletBinding()]
     param(
@@ -203,13 +306,85 @@ advisorresources
         'RedHat', 'MariaDB', 'RedisCache', 'CosmosDB', 'SqlDataWarehouse',
         'SUSELinux', 'AppService', 'BlockBlob', 'AzureDataExplorer', 'VMwareCloudSimple'
     )
-    $reservationRecs = [System.Collections.Generic.List[PSCustomObject]]::new()
+    # That's one request per subscription and type, a few seconds each, so skip
+    # the ones that can't return a recommendation anyone could use.
+    $offerSkips = [System.Collections.Generic.List[string]]::new()
+    $eligibleSubs = [System.Collections.Generic.List[object]]::new()
     foreach ($sub in $Subscriptions) {
-        foreach ($rrType in $rrResourceTypes) {
+        $offer = Get-ReservationIneligibleOffer -Subscription $sub
+        if ($offer) { $offerSkips.Add($offer) } else { $eligibleSubs.Add($sub) }
+    }
+    $typePlan = @{}
+    if ($eligibleSubs.Count -gt 0) {
+        try {
+            $typePlan = Get-ReservationTypePlan -SubscriptionIds @($eligibleSubs | ForEach-Object { [string]$_.Id }) -ReservationTypes $rrResourceTypes
+        }
+        catch {
+            $typePlan = @{}
+            Write-Host "    Couldn't read the resource inventory, so every reservation type is requested: $($_.Exception.Message)" -ForegroundColor DarkGray
+        }
+    }
+    $requestPlan = @(foreach ($sub in $eligibleSubs) {
+            $types = @(if ($typePlan.ContainsKey([string]$sub.Id)) { $typePlan[[string]$sub.Id] } else { $rrResourceTypes })
+            if ($types.Count -gt 0) {
+                $requests = @(foreach ($rrType in $types) {
+                        $rrFilter = "properties/scope eq 'Single' and properties/resourceType eq '$rrType' and properties/lookBackPeriod eq 'Last30Days'"
+                        @{ Type = $rrType; Method = 'GET'; Path = "/subscriptions/$($sub.Id)/providers/Microsoft.Consumption/reservationRecommendations?api-version=2023-05-01&`$filter=$([uri]::EscapeDataString($rrFilter))" }
+                    })
+                [pscustomobject]@{ Subscription = $sub; Types = $types; Requests = $requests }
+            }
+        })
+    $plannedRequests = 0
+    foreach ($entry in $requestPlan) { $plannedRequests += $entry.Types.Count }
+    $offerSkipCount = $offerSkips.Count * $rrResourceTypes.Count
+    $typeSkipCount = $eligibleSubs.Count * $rrResourceTypes.Count - $plannedRequests
+    $skipNote = $null
+    if ($offerSkipCount + $typeSkipCount -gt 0) {
+        $offerReason = "for $(Format-ReservationCount -Count $offerSkips.Count -Noun 'subscription') whose offer type doesn't get reservation discounts ($(@($offerSkips | Select-Object -Unique) -join ', '))"
+        $typeReason = 'where Resource Graph showed no matching resources'
+        $reasons = if ($offerSkipCount -gt 0 -and $typeSkipCount -gt 0) {
+            ": $('{0:N0}' -f $offerSkipCount) $offerReason, and $('{0:N0}' -f $typeSkipCount) $typeReason."
+        }
+        elseif ($offerSkipCount -gt 0) { " $offerReason." }
+        else { " $typeReason." }
+        $skipNote = "Skipped $('{0:N0}' -f ($offerSkipCount + $typeSkipCount)) of $('{0:N0}' -f (@($Subscriptions).Count * $rrResourceTypes.Count)) reservation purchase requests$reasons"
+        if ($typeSkipCount -gt 0) { $skipNote += " Usage from resources deleted in the last 30 days, or in resource groups you can't read, isn't checked." }
+    }
+    if ($plannedRequests -gt 0) {
+        Write-Host "  Reading reservation purchase recommendations: $(Format-ReservationCount -Count $plannedRequests -Noun 'request') for $(Format-ReservationCount -Count $requestPlan.Count -Noun 'subscription')..." -ForegroundColor Cyan
+    }
+    if ($skipNote) { Write-Host "    $skipNote" -ForegroundColor DarkGray }
+
+    $reservationRecs = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $progressClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $nextProgress = $script:ReservationProgressSeconds
+    $answered = 0
+    $subsDone = 0
+    $sent = 0
+    foreach ($entry in $requestPlan) {
+        if ($subsDone -ge $sent) {
+            # Send the next few subscriptions' requests together, a few at a time,
+            # then read the answers in order so results stay the same.
+            $batch = [System.Collections.Generic.List[hashtable]]::new()
+            while ($sent -lt $requestPlan.Count -and $batch.Count -lt 16) {
+                $batch.AddRange([hashtable[]]$requestPlan[$sent].Requests)
+                $sent++
+            }
+            Invoke-AzRestMethodParallel -Requests $batch.ToArray()
+            # Every request in the batch has its answer now, so time left is estimated from those.
+            $answered += $batch.Count
+            if ($sent -lt $requestPlan.Count -and $progressClock.Elapsed.TotalSeconds -ge $nextProgress) {
+                $nextProgress = $progressClock.Elapsed.TotalSeconds + $script:ReservationProgressSeconds
+                $secondsLeft = $progressClock.Elapsed.TotalSeconds / $answered * ($plannedRequests - $answered)
+                $timeLeft = if ($secondsLeft -lt 60) { 'under a minute left' } else { "about $([math]::Ceiling($secondsLeft / 60)) min left" }
+                Write-Host "    $('{0:N0}' -f $answered) of $(Format-ReservationCount -Count $plannedRequests -Noun 'request') ($sent of $($requestPlan.Count) subscriptions), $timeLeft..." -ForegroundColor DarkGray
+            }
+        }
+        $sub = $entry.Subscription
+        foreach ($request in $entry.Requests) {
+            $rrType = $request.Type
             try {
-                $rrFilter = "properties/scope eq 'Single' and properties/resourceType eq '$rrType' and properties/lookBackPeriod eq 'Last30Days'"
-                $rrPath = "/subscriptions/$($sub.Id)/providers/Microsoft.Consumption/reservationRecommendations?api-version=2023-05-01&`$filter=$([uri]::EscapeDataString($rrFilter))"
-                $rrResp = Invoke-AzRestMethodWithRetry -Path $rrPath -Method GET
+                $rrResp = $request.Response
                 # Consumption explicitly returns 204 when there are no recommendations.
                 if ($rrResp -and $rrResp.StatusCode -eq 204) { continue }
                 $rrResult = Get-FinOpsListResult -FirstResponse $rrResp -Context "Reservation recommendations for $($sub.Name) / $rrType"
@@ -261,6 +436,7 @@ advisorresources
                 if ($denied) { break }
             }
         }
+        $subsDone++
     }
     if ($reservationRecs.Count -gt 0) {
         Write-Host "  Retrieved $($reservationRecs.Count) reservation purchase recommendations." -ForegroundColor Cyan
@@ -317,6 +493,10 @@ advisorresources
         }
     }
     $costIssue = if ($estimateIssues.Count -gt 0) { $estimateIssues -join ' ' } else { $null }
+    $notes = @(
+        if ($readErrors.Count -gt 0) { "Recommendation coverage is incomplete. $($readErrors -join ' ')" }
+        if ($skipNote) { $skipNote }
+    )
 
     return [PSCustomObject]@{
         AdvisorRecommendations     = $allRecommendations
@@ -329,7 +509,7 @@ advisorresources
         AccessDenied               = $accessDenied
         CoverageIncomplete         = ($readErrors.Count -gt 0)
         ReadErrors                 = @($readErrors)
-        Note                       = if ($readErrors.Count -gt 0) { "Recommendation coverage is incomplete. $($readErrors -join ' ')" } else { $null }
+        Note                       = if ($notes.Count -gt 0) { $notes -join ' ' } else { $null }
         Summary                    = "$($allRecommendations.Count) Advisor + $($reservationRecs.Count) reservation recommendations"
     }
 }
