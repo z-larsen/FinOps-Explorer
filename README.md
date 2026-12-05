@@ -1,4 +1,8 @@
 <!-- markdownlint-disable -->
+<p align="center">
+  <img src="docs/images/finops-explorer-logo.png" alt="FinOps Explorer logo: a sailboat on waves inside a compass ring, with the tagline Navigate Your Cloud Costs." width="360">
+</p>
+
 # FinOps Explorer
 
 An **unofficial, standalone preview snapshot** of the FinOps Explorer terminal
