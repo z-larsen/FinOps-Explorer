@@ -82,7 +82,7 @@ function Get-ResourceCosts {
         'microsoft.automation/automationaccounts'    = 'Automation Account'
         'microsoft.dbformysql/flexibleservers'       = 'MySQL Flexible'
         'microsoft.dbforpostgresql/flexibleservers'  = 'PostgreSQL Flexible'
-        'microsoft.cosmosdb/databaseaccounts'        = 'Cosmos DB'
+        'microsoft.documentdb/databaseaccounts'      = 'Cosmos DB'
         'microsoft.cache/redis'                      = 'Redis Cache'
         'microsoft.cdn/profiles'                     = 'CDN / Front Door'
         'microsoft.containerregistry/registries'     = 'Container Registry'

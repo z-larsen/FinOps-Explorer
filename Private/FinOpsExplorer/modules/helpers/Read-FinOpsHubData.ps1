@@ -1645,6 +1645,7 @@ function ConvertTo-TagInventoryFromHub {
     $tagReadErrors = [System.Collections.Generic.List[string]]::new()
     $unverifiedTagResourceCount = 0
     $seenResources = @{}
+    $tagLocationCounts = @{}
     $props = $HubData[0].PSObject.Properties.Name
 
     foreach ($row in $HubData) {
@@ -1703,6 +1704,13 @@ function ConvertTo-TagInventoryFromHub {
                 }
                 $tagNames[$tName].Values[$tVal].ResourceCount++
                 $tagNames[$tName].Values[$tVal].ResourceTypes[$resType] = $true
+
+                # Same "Subscription / resource group" labels as the Resource Graph tag inventory
+                if (-not $tagLocationCounts.ContainsKey($tName)) {
+                    $tagLocationCounts[$tName] = [System.Collections.Generic.Dictionary[string, int]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                }
+                $loc = "$sub / $rg"
+                if ($tagLocationCounts[$tName].ContainsKey($loc)) { $tagLocationCounts[$tName][$loc] += 1 } else { $tagLocationCounts[$tName][$loc] = 1 }
             }
         }
         else {
@@ -1735,6 +1743,15 @@ function ConvertTo-TagInventoryFromHub {
         }
     }
 
+    $tagLocations = @{}
+    foreach ($kv in $tagLocationCounts.GetEnumerator()) {
+        $locations = [System.Collections.Generic.List[string]]::new()
+        foreach ($entry in ($kv.Value.GetEnumerator() | Sort-Object @{ Expression = 'Value'; Descending = $true }, @{ Expression = 'Key'; Descending = $false })) {
+            $locations.Add($entry.Key)
+        }
+        $tagLocations[$kv.Key] = $locations
+    }
+
     $untaggedCount = $totalResources - $taggedCount - $unverifiedTagResourceCount
     $coverageIncomplete = $tagReadErrors.Count -gt 0
     $coverage = if ($coverageIncomplete) { $null } elseif ($totalResources -gt 0) { [math]::Round(($taggedCount / $totalResources) * 100, 1) } else { 0 }
@@ -1749,6 +1766,7 @@ function ConvertTo-TagInventoryFromHub {
         UntaggedCount              = $untaggedCount
         TagCoverage                = $coverage
         UntaggedResources          = @($untaggedResources)
+        TagLocations               = $tagLocations
         Source                     = 'Hub'
         CoverageIncomplete         = $coverageIncomplete
         ReadErrors                 = $tagReadErrors.ToArray()

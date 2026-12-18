@@ -1780,7 +1780,8 @@ function Invoke-FinOpsExplorer {
                         }
                         elseif ($hubTagInventory) { $hubTagInventory.TagNames }
                         else { @{} }
-                        $output = & $fn -ExistingTags $tags; break
+                        $locations = if ($tagInventory.TagLocations -is [hashtable]) { $tagInventory.TagLocations } else { @{} }
+                        $output = & $fn -ExistingTags $tags -TagLocations $locations; break
                     }
                     'Get-PolicyRecommendations' {
                         if ($results.ContainsKey('_error_Get-PolicyInventory') -or -not $results.ContainsKey('Get-PolicyInventory') -or
@@ -4946,8 +4947,8 @@ td > .trend:first-child { margin-left: 0; }
                         $htmlCols = @('Category', 'Impact', 'Resource', 'Problem', 'Savings')
                     }
                     'Get-TagRecommendations' {
-                        $htmlRows = $data.Analysis | ForEach-Object { [PSCustomObject]@{ Tag = $_.TagName; Status = $_.Status; Priority = $_.Priority; Pillar = $_.Pillar; Example = $_.Example } }
-                        $htmlCols = @('Tag', 'Status', 'Priority', 'Pillar', 'Example')
+                        $htmlRows = $data.Analysis | ForEach-Object { [PSCustomObject]@{ Tag = $_.TagName; Status = $_.Status; Priority = $_.Priority; Pillar = $_.Pillar; Location = $_.Location; Example = $_.Example } }
+                        $htmlCols = @('Tag', 'Status', 'Priority', 'Pillar', 'Location', 'Example')
                     }
                     'Get-PolicyInventory' {
                         $htmlRows = $data.Assignments | ForEach-Object { [PSCustomObject]@{ Name = $_.AssignmentName; Effect = $_.Effect; Enforcement = $_.EnforcementMode; Scope = $_.Scope; ScopeDisplayName = $_.ScopeDisplayName } }

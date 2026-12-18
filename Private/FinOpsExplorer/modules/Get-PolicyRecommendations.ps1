@@ -32,21 +32,21 @@ function Get-PolicyRecommendations {
     # -- Curated FinOps / Cost Governance Policies ----------------------
     # These are Azure built-in policy definition IDs verified from
     # https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies
+    # AllowedEffects lists one effect when the built-in definition has no effect parameter.
     $recommendedPolicies = @(
         # === TAGGING & NAMING (CAF: Enforce Tagging and Naming) ===
         [PSCustomObject]@{
-            PolicyDefId  = '/providers/Microsoft.Authorization/policyDefinitions/726aca4c-86e9-4b04-b0c5-073027359532'
+            PolicyDefId  = '/providers/Microsoft.Authorization/policyDefinitions/871b6d14-10aa-478d-b590-94f262ecfa99'
             DisplayName  = 'Require a tag on resources'
             Category     = 'Tags'
             Pillar       = 'Understand'
             Priority     = 'Required'
             DefaultEffect = 'Deny'
-            AllowedEffects = @('Audit','Deny','Disabled')
+            AllowedEffects = @('Deny')
             Purpose      = 'Enforce tagging on all resources for cost allocation and chargeback visibility'
             Reference    = 'https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies#tags'
             Parameters   = @(
                 @{ Name = 'tagName';  Label = 'Tag name (e.g. CostCenter)'; Required = $true }
-                @{ Name = 'tagValue'; Label = 'Tag value (leave blank for any value)'; Required = $false }
             )
         }
         [PSCustomObject]@{
@@ -56,7 +56,7 @@ function Get-PolicyRecommendations {
             Pillar       = 'Understand'
             Priority     = 'Required'
             DefaultEffect = 'Deny'
-            AllowedEffects = @('Audit','Deny','Disabled')
+            AllowedEffects = @('Deny')
             Purpose      = 'Enforce tagging on resource groups for cost allocation at the container level'
             Reference    = 'https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies#tags'
             Parameters   = @(
@@ -70,7 +70,7 @@ function Get-PolicyRecommendations {
             Pillar       = 'Understand'
             Priority     = 'Recommended'
             DefaultEffect = 'Modify'
-            AllowedEffects = @('Modify','Disabled')
+            AllowedEffects = @('Modify')
             Purpose      = 'Auto-inherit tags from resource group to child resources for consistent cost allocation'
             Reference    = 'https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies#tags'
             Parameters   = @(
@@ -84,7 +84,7 @@ function Get-PolicyRecommendations {
             Pillar       = 'Understand'
             Priority     = 'Recommended'
             DefaultEffect = 'Modify'
-            AllowedEffects = @('Modify','Disabled')
+            AllowedEffects = @('Modify')
             Purpose      = 'Auto-inherit tags from subscription to resources for top-level cost allocation'
             Reference    = 'https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies#tags'
             Parameters   = @(
@@ -116,7 +116,7 @@ function Get-PolicyRecommendations {
             Pillar       = 'Optimize'
             Priority     = 'Required'
             DefaultEffect = 'Deny'
-            AllowedEffects = @('Audit','Deny','Disabled')
+            AllowedEffects = @('Deny')
             Purpose      = 'Restrict VM sizes to prevent over-provisioning and control compute costs'
             Reference    = 'https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies#compute'
             Parameters   = @(
@@ -140,32 +140,31 @@ function Get-PolicyRecommendations {
             )
         }
 
-        # === ALLOWED DISK SKUS (CAF) ===
+        # === AUDIT VMS ON UNMANAGED DISKS ===
+        # This built-in policy has no parameters and its effect is always audit.
         [PSCustomObject]@{
             PolicyDefId  = '/providers/Microsoft.Authorization/policyDefinitions/06a78e20-9358-41c9-923c-fb736d382a4d'
-            DisplayName  = 'Allowed managed disk SKUs'
+            DisplayName  = 'Audit VMs that do not use managed disks'
             Category     = 'Compute'
             Pillar       = 'Optimize'
             Priority     = 'Recommended'
-            DefaultEffect = 'Deny'
-            AllowedEffects = @('Audit','Deny','Disabled')
-            Purpose      = 'Restrict managed disk types to prevent costly Premium or Ultra disks where not needed'
+            DefaultEffect = 'Audit'
+            AllowedEffects = @('Audit')
+            Purpose      = 'Find VMs that still use unmanaged disks, which Azure has retired, so they can move to managed disks'
             Reference    = 'https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies#compute'
-            Parameters   = @(
-                @{ Name = 'listOfAllowedSKUs'; Label = 'Allowed disk SKUs (comma-separated, e.g. Standard_LRS,StandardSSD_LRS,Premium_LRS)'; Required = $true; IsArray = $true }
-            )
+            Parameters   = @()
         }
 
-        # === DEPLOY DIAGNOSTIC SETTINGS (CAF) ===
+        # === AUDIT DIAGNOSTIC SETTINGS (CAF) ===
         [PSCustomObject]@{
             PolicyDefId  = '/providers/Microsoft.Authorization/policyDefinitions/7f89b1eb-583c-429a-8828-af049802c1d9'
-            DisplayName  = 'Audit diagnostic setting'
+            DisplayName  = 'Audit diagnostic setting for selected resource types'
             Category     = 'Monitoring'
             Pillar       = 'Understand'
             Priority     = 'Required'
             DefaultEffect = 'AuditIfNotExists'
-            AllowedEffects = @('AuditIfNotExists','Disabled')
-            Purpose      = 'Automatically enable logging for diagnostics - ensures visibility into resource operations and costs'
+            AllowedEffects = @('AuditIfNotExists')
+            Purpose      = 'Find resources of the selected types that have no diagnostic setting, so their operations and costs stay visible'
             Reference    = 'https://learn.microsoft.com/en-us/azure/governance/policy/samples/built-in-policies#monitoring'
             Parameters   = @(
                 @{ Name = 'listOfResourceTypes'; Label = 'Resource types to audit (comma-separated, e.g. Microsoft.Compute/virtualMachines,Microsoft.Sql/servers,Microsoft.Storage/storageAccounts)'; Required = $true; IsArray = $true }
